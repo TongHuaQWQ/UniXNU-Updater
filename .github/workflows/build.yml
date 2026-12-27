@@ -1,0 +1,41 @@
+name: Build UniXNU Updater
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build UniXNU Updater.app
+        run: |
+          VERSION="0.3.4"
+          if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh "$VERSION" "${GITHUB_RUN_NUMBER:-1}"
+
+      - name: Package zip and SHA-256
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "build/UniXNU Updater.app" "dist/UniXNU-Updater-macos-arm64.zip"
+          (cd dist && shasum -a 256 UniXNU-Updater-macos-arm64.zip > UniXNU-Updater-macos-arm64.zip.sha256)
+          cat dist/UniXNU-Updater-macos-arm64.zip.sha256
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniXNU-Updater-macos-arm64
+          path: dist/
+          retention-days: 30

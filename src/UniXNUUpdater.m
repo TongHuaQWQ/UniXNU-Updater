@@ -1,0 +1,3164 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// UniXNU Updater.app — Native macOS 27 3-card Software Update UI + Local LAN / Personal GitHub Actions OTA + Keychain PAT
+#import <Cocoa/Cocoa.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <IOKit/IOKitLib.h>
+#import <Security/Authorization.h>
+#import <Security/AuthorizationTags.h>
+#import <Security/Security.h>
+#import <stdatomic.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+
+static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
+static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
+static NSString *const kDefaultWorkflowFile = @"build-kernel-min.yml";
+static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
+static NSString *const kKeychainAccount     = @"github-pat";
+
+static NSString *userStageDir(void) {
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *base = caches.firstObject ?: NSTemporaryDirectory();
+    return [base stringByAppendingPathComponent:@"org.unixnu.ota/staged"];
+}
+
+// ── Encrypted local PAT storage (device-bound AES-256-CBC, 0600; zero legacy Keychain popup) ──
+
+static NSString *patStoragePath(void) {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: NSHomeDirectory();
+    return [[base stringByAppendingPathComponent:@"org.unixnu.ota"] stringByAppendingPathComponent:@"pat.enc"];
+}
+
+static NSString *stableHardwareUUID(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"));
+    if (svc) {
+        CFTypeRef ref = IORegistryEntryCreateCFProperty(svc, CFSTR(kIOPlatformUUIDKey), kCFAllocatorDefault, 0);
+        IOObjectRelease(svc);
+        if (ref && CFGetTypeID(ref) == CFStringGetTypeID()) {
+            NSString *uuid = (__bridge_transfer NSString *)ref;
+            if (uuid.length > 0) return uuid;
+        } else if (ref) {
+            CFRelease(ref);
+        }
+    }
+    return @"unixnu-uke-stable-id";
+}
+
+static void deriveDeviceKey(unsigned char outKey[32], unsigned char outIv[16]) {
+    NSString *seed = [NSString stringWithFormat:@"%@|%@|%@", kKeychainService, stableHardwareUUID(), NSUserName()];
+    NSData *d = [seed dataUsingEncoding:NSUTF8StringEncoding];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, outKey);
+    NSData *ivSeed = [[seed stringByAppendingString:@"|iv"] dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char h2[32];
+    CC_SHA256(ivSeed.bytes, (CC_LONG)ivSeed.length, h2);
+    memcpy(outIv, h2, 16);
+}
+
+static NSString *loadGitHubPAT(void) {
+    // 1. Try modern Data Protection Keychain silently (never touches legacy login.keychain-db)
+    NSDictionary *query = @{
+        (__bridge id)kSecClass:                     (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService:               kKeychainService,
+        (__bridge id)kSecAttrAccount:               kKeychainAccount,
+        (__bridge id)kSecUseDataProtectionKeychain: @YES,
+        (__bridge id)kSecReturnData:                @YES,
+        (__bridge id)kSecMatchLimit:                (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef result = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) == errSecSuccess && result) {
+        NSData *data = (__bridge_transfer NSData *)result;
+        NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    // 2. Fallback: device-bound AES-256-CBC encrypted file (0600)
+    NSData *enc = [NSData dataWithContentsOfFile:patStoragePath()];
+    if (enc.length == 0) return @"";
+    unsigned char key[32], iv[16];
+    deriveDeviceKey(key, iv);
+    NSMutableData *plain = [NSMutableData dataWithLength:enc.length + kCCBlockSizeAES128];
+    size_t outLen = 0;
+    CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 key, sizeof(key), iv, enc.bytes, enc.length,
+                                 plain.mutableBytes, plain.length, &outLen);
+    if (st != kCCSuccess) return @"";
+    plain.length = outLen;
+    NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+static BOOL saveGitHubPAT(NSString *pat) {
+    NSString *trimmed = [pat stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *path = patStoragePath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    // Try modern Data Protection Keychain first
+    NSDictionary *base = @{
+        (__bridge id)kSecClass:                     (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService:               kKeychainService,
+        (__bridge id)kSecAttrAccount:               kKeychainAccount,
+        (__bridge id)kSecUseDataProtectionKeychain: @YES,
+    };
+    SecItemDelete((__bridge CFDictionaryRef)base);
+    if (trimmed.length == 0) {
+        [fm removeItemAtPath:path error:nil];
+        return YES;
+    }
+    NSMutableDictionary *item = [base mutableCopy];
+    item[(__bridge id)kSecValueData] = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlocked;
+    if (SecItemAdd((__bridge CFDictionaryRef)item, NULL) == errSecSuccess) {
+        [fm removeItemAtPath:path error:nil];
+        return YES;
+    }
+
+    // Fallback: device-bound AES-256-CBC encrypted 0600 file (no Keychain dialog)
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0700}
+                        error:nil];
+    NSData *plain = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char key[32], iv[16];
+    deriveDeviceKey(key, iv);
+    NSMutableData *enc = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
+    size_t outLen = 0;
+    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 key, sizeof(key), iv, plain.bytes, plain.length,
+                                 enc.mutableBytes, enc.length, &outLen);
+    if (st != kCCSuccess) return NO;
+    enc.length = outLen;
+    if (![enc writeToFile:path atomically:YES]) return NO;
+    [fm setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
+    return YES;
+}
+
+static NSString *patExpiryWarningString(BOOL *outExpired) {
+    if (outExpired) *outExpired = NO;
+    NSString *expStr = [[NSUserDefaults standardUserDefaults] stringForKey:@"ghPatExpiryDate"];
+    if (expStr.length != 10) return nil;
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat = @"yyyy-MM-dd";
+    NSDate *expDate = [df dateFromString:expStr];
+    if (!expDate) return nil;
+    NSInteger days = (NSInteger)ceil([expDate timeIntervalSinceNow] / 86400.0);
+    if (days <= 0) {
+        if (outExpired) *outExpired = YES;
+        return [NSString stringWithFormat:@"GitHub PAT 已于 %@ 过期，请点「配置…」重新生成", expStr];
+    }
+    if (days <= 7) {
+        return [NSString stringWithFormat:@"GitHub PAT 将在 %ld 天后（%@）过期，请提前续期", (long)days, expStr];
+    }
+    return nil;
+}
+
+static NSString *sha256OfFile(NSString *path) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    @autoreleasepool {
+        while (YES) {
+            NSData *chunk = [fh readDataOfLength:262144];
+            if (chunk.length == 0) break;
+            CC_SHA256_Update(&ctx, chunk.bytes, (CC_LONG)chunk.length);
+        }
+    }
+    [fh closeFile];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static void cleanupStagedImages(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = userStageDir();
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in items) {
+        if ([name hasSuffix:@".img"] || [name hasSuffix:@".tmp"] ||
+            [name hasSuffix:@".zip"] || [name hasPrefix:@"part_"] ||
+            [name isEqualToString:@"unzipped"]) {
+            [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+        }
+    }
+}
+
+static NSAttributedString *renderMarkdownAttributedString(NSString *raw, CGFloat baseSize) {
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) {
+        return [[NSAttributedString alloc] initWithString:@""];
+    }
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSArray<NSString *> *lines = [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSFont *bodyFont = [NSFont systemFontOfSize:baseSize];
+    NSFont *boldFont = [NSFont systemFontOfSize:baseSize weight:NSFontWeightSemibold];
+    NSFont *codeFont = [NSFont monospacedSystemFontOfSize:(baseSize - 0.5) weight:NSFontWeightRegular];
+    NSFont *h2Font   = [NSFont systemFontOfSize:(baseSize + 1.5) weight:NSFontWeightBold];
+    NSFont *h3Font   = [NSFont systemFontOfSize:(baseSize + 0.5) weight:NSFontWeightSemibold];
+
+    for (NSUInteger idx = 0; idx < lines.count; idx++) {
+        NSString *line = lines[idx];
+        NSString *trim = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (trim.length == 0) continue;
+
+        NSFont *lineFont = bodyFont;
+        NSColor *lineColor = [NSColor labelColor];
+        BOOL isHeading = NO;
+        if ([trim hasPrefix:@"### "]) {
+            trim = [trim substringFromIndex:4];
+            lineFont = h3Font;
+            isHeading = YES;
+        } else if ([trim hasPrefix:@"## "]) {
+            trim = [trim substringFromIndex:3];
+            lineFont = h2Font;
+            isHeading = YES;
+        } else if ([trim hasPrefix:@"# "]) {
+            trim = [trim substringFromIndex:2];
+            lineFont = h2Font;
+            isHeading = YES;
+        } else if ([trim hasPrefix:@"- "] || [trim hasPrefix:@"* "]) {
+            trim = [@"• " stringByAppendingString:[trim substringFromIndex:2]];
+        }
+
+        if (out.length > 0) {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+        }
+
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.lineSpacing = 3.5;
+        ps.paragraphSpacing = isHeading ? 4.0 : 2.5;
+        ps.paragraphSpacingBefore = (isHeading && out.length > 0) ? 7.0 : 0.0;
+
+        // Parse inline **bold** and `code` tokens cleanly
+        NSUInteger pos = 0;
+        NSUInteger len = trim.length;
+        while (pos < len) {
+            NSRange bRange = [trim rangeOfString:@"**" options:0 range:NSMakeRange(pos, len - pos)];
+            NSRange cRange = [trim rangeOfString:@"`" options:0 range:NSMakeRange(pos, len - pos)];
+            NSUInteger nextTok = NSNotFound;
+            BOOL isBoldTok = NO;
+            if (bRange.location != NSNotFound && (cRange.location == NSNotFound || bRange.location < cRange.location)) {
+                nextTok = bRange.location;
+                isBoldTok = YES;
+            } else if (cRange.location != NSNotFound) {
+                nextTok = cRange.location;
+                isBoldTok = NO;
+            }
+
+            if (nextTok == NSNotFound) {
+                NSString *seg = [trim substringFromIndex:pos];
+                [out appendAttributedString:[[NSAttributedString alloc] initWithString:seg attributes:@{
+                    NSFontAttributeName: lineFont,
+                    NSForegroundColorAttributeName: lineColor,
+                    NSParagraphStyleAttributeName: ps
+                }]];
+                break;
+            }
+            if (nextTok > pos) {
+                NSString *seg = [trim substringWithRange:NSMakeRange(pos, nextTok - pos)];
+                [out appendAttributedString:[[NSAttributedString alloc] initWithString:seg attributes:@{
+                    NSFontAttributeName: lineFont,
+                    NSForegroundColorAttributeName: lineColor,
+                    NSParagraphStyleAttributeName: ps
+                }]];
+            }
+            NSString *delim = isBoldTok ? @"**" : @"`";
+            NSUInteger contentStart = nextTok + delim.length;
+            NSRange closeRange = (contentStart < len)
+                ? [trim rangeOfString:delim options:0 range:NSMakeRange(contentStart, len - contentStart)]
+                : NSMakeRange(NSNotFound, 0);
+            if (closeRange.location == NSNotFound) {
+                NSString *seg = [trim substringFromIndex:nextTok];
+                [out appendAttributedString:[[NSAttributedString alloc] initWithString:seg attributes:@{
+                    NSFontAttributeName: lineFont,
+                    NSForegroundColorAttributeName: lineColor,
+                    NSParagraphStyleAttributeName: ps
+                }]];
+                break;
+            }
+            NSString *inner = [trim substringWithRange:NSMakeRange(contentStart, closeRange.location - contentStart)];
+            if (isBoldTok) {
+                inner = [inner stringByReplacingOccurrencesOfString:@"`" withString:@""];
+            }
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:inner attributes:@{
+                NSFontAttributeName: isBoldTok ? boldFont : codeFont,
+                NSForegroundColorAttributeName: isBoldTok ? [NSColor labelColor] : [NSColor secondaryLabelColor],
+                NSParagraphStyleAttributeName: ps
+            }]];
+            pos = closeRange.location + delim.length;
+        }
+    }
+    return out;
+}
+
+static NSString *osBuildSummary(void) {
+    char buf[128] = {0};
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname("kern.osversion", buf, &len, NULL, 0) == 0 && buf[0]) {
+        return [NSString stringWithFormat:@"macOS Golden Gate 27.3 (%s) · UniXNU", buf];
+    }
+    return @"macOS Golden Gate 27.3 · UniXNU";
+}
+
+static BOOL kernelSupportsOtaSlotCtrl(void) {
+    size_t len = 0;
+    return sysctlbyname("kern.unixnu_ota_slot_ctrl", NULL, &len, NULL, 0) == 0;
+}
+
+static BOOL kernelSupportsOtaFlash(void) {
+    size_t len = 0;
+    return sysctlbyname("kern.unixnu_ota_status", NULL, &len, NULL, 0) == 0;
+}
+
+static NSString *sysctlString(const char *name) {
+    char buf[1024] = {0};
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname(name, buf, &len, NULL, 0) != 0 || !buf[0]) return @"";
+    return [NSString stringWithUTF8String:buf] ?: @"";
+}
+
+static NSString *otaFlashStatusRaw(void) {
+    char buf[512] = {0};
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname("kern.unixnu_ota_status", buf, &len, NULL, 0) != 0) return @"";
+    return [NSString stringWithUTF8String:buf];
+}
+
+static NSString *otaSlotSummary(BOOL *outOk, NSString **outActiveSlot, NSString **outTargetSlot, BOOL *outTargetUnbootable) {
+    if (outOk) *outOk = NO;
+    if (outActiveSlot) *outActiveSlot = nil;
+    if (outTargetSlot) *outTargetSlot = nil;
+    if (outTargetUnbootable) *outTargetUnbootable = NO;
+    char buf[512] = {0};
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname("kern.unixnu_ota_slots", buf, &len, NULL, 0) != 0 || !buf[0]) {
+        return @"未探测到内核 LUN4 探针（需 r82a+）";
+    }
+    NSString *raw = [NSString stringWithUTF8String:buf];
+    NSString *ok = @"0", *act = @"?", *tgt = @"?", *hcrc = @"0", *ecrc = @"0";
+    NSString *bootA = @"", *bootB = @"";
+    for (NSString *tok in [raw componentsSeparatedByString:@" "]) {
+        if ([tok hasPrefix:@"ok="]) ok = [tok substringFromIndex:3];
+        else if ([tok hasPrefix:@"active="]) act = [tok substringFromIndex:7];
+        else if ([tok hasPrefix:@"target="]) tgt = [tok substringFromIndex:7];
+        else if ([tok hasPrefix:@"hcrc="]) hcrc = [tok substringFromIndex:5];
+        else if ([tok hasPrefix:@"ecrc="]) ecrc = [tok substringFromIndex:5];
+        else if ([tok hasPrefix:@"boot_a="]) bootA = tok;
+        else if ([tok hasPrefix:@"boot_b="]) bootB = tok;
+    }
+    if ([ok isEqualToString:@"1"] && ([act isEqualToString:@"a"] || [act isEqualToString:@"b"])) {
+        if (outOk) *outOk = YES;
+        if (outActiveSlot) *outActiveSlot = act;
+        if (outTargetSlot) *outTargetSlot = tgt;
+        NSString *tgtInfo = [tgt isEqualToString:@"a"] ? bootA : bootB;
+        if (outTargetUnbootable && ([tgtInfo containsString:@"u1)"] || [tgtInfo containsString:@"t0,s0"])) {
+            *outTargetUnbootable = YES;
+        }
+        return [NSString stringWithFormat:@"当前槽位 %@ → 目标槽位 %@ · GPT %@",
+                [act uppercaseString], [tgt uppercaseString],
+                ([hcrc isEqualToString:@"1"] && [ecrc isEqualToString:@"1"]) ? @"✓" : @"!"];
+    }
+    return [NSString stringWithFormat:@"LUN4 GPT 异常（%@）", raw.length > 48 ? [raw substringToIndex:48] : raw];
+}
+
+static NSBox *makeMacOS27Card(NSRect frame) {
+    NSBox *card = [[NSBox alloc] initWithFrame:frame];
+    card.boxType = NSBoxCustom;
+    card.cornerRadius = 11.0;
+    card.borderWidth = 0.0;
+    card.fillColor = [[NSColor labelColor] colorWithAlphaComponent:0.042];
+    card.titlePosition = NSNoTitle;
+    card.contentViewMargins = NSZeroSize;
+    return card;
+}
+
+static NSBox *makeSoftSep(NSRect frame) {
+    NSBox *s = [[NSBox alloc] initWithFrame:frame];
+    s.boxType = NSBoxCustom;
+    s.borderWidth = 0.0;
+    s.fillColor = [[NSColor labelColor] colorWithAlphaComponent:0.07];
+    s.titlePosition = NSNoTitle;
+    return s;
+}
+
+static BOOL runUnzip(NSString *zipPath, NSString *destDir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:destDir error:nil];
+    [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/unzip";
+    task.arguments = @[@"-o", @"-q", zipPath, @"-d", destDir];
+    @try {
+        [task launch];
+        [task waitUntilExit];
+        return task.terminationStatus == 0;
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
+static NSString *findFileRecursive(NSString *dir, BOOL (^matcher)(NSString *name)) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+    for (NSString *rel in en) {
+        NSString *full = [dir stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) {
+            if (matcher([rel lastPathComponent])) return full;
+        }
+    }
+    return nil;
+}
+
+@interface UniXNUUpdaterApp : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate, NSURLSessionTaskDelegate>
+@property (strong) NSWindow *window;
+@property (strong) NSStatusItem *statusItem;
+@property (strong) NSMenuItem *statusMenuItem;
+
+@property (strong) NSString *manifestSource;
+@property (strong) NSDictionary *manifest;
+@property (strong) NSURLSession *session;
+@property (strong) NSURLSessionDownloadTask *downloadTask;
+@property (assign) BOOL busy;
+@property (assign) BOOL mtDownloadCancelled;
+@property (assign) NSTimeInterval dlStartTime;
+@property (assign) int64_t mtTotalBytes;
+@property (strong) NSTimer *mtProgressTimer;
+@property (assign) AuthorizationRef authRef;
+@property (strong) NSTimer *flashPollTimer;
+@property (strong) NSTimer *cloudBuildPollTimer;
+@property (assign) BOOL readyToReboot;
+@property (strong) NSString *rollbackBanner;
+@property (strong) NSString *upstreamLatestVersion;
+@property (strong) NSString *upstreamLatestNotes;
+@property (strong) NSString *upstreamMainSha;
+@property (strong) NSDictionary *upstreamChangelogJson;
+@property (strong) NSArray<NSDictionary *> *ghSuccessfulRuns;
+@property (assign) BOOL forceRollbackSelection;
+@property (strong) NSString *lastActiveRunId;
+@property (strong) NSString *lastFailedRunUrl;
+@property (strong) NSString *lastSeenLatestRunId;
+@property (assign) NSTimeInterval dispatchedAtTime;
+@property (strong) NSString *dispatchedPrevRunId;
+
+@property (strong) NSProgressIndicator *spinner;
+@property (strong) NSButton    *currentNotesButton;
+@property (strong) NSButton    *checkButton;
+@property (strong) NSTextField *updateTitle;
+@property (strong) NSTextField *updateSize;
+@property (strong) NSTextField *notesLabel;
+@property (strong) NSButton    *updateButton;
+@property (strong) NSButton    *cloudBuildButton;
+@property (strong) NSProgressIndicator *progressBar;
+@property (strong) NSTextField *progressLabel;
+@property (strong) NSPopUpButton *channelPopup;
+@property (strong) NSButton      *historyButton;
+@property (strong) NSButton      *configRepoButton;
+@property (strong) NSPanel       *versionInfoSheet;
+@property (strong) NSBox         *topCardBox;
+@property (strong) NSBox         *updCardBox;
+@property (strong) NSBox         *userlandCardBox;
+@property (strong) NSBox         *cfgCardBox;
+@property (strong) NSTextField   *userlandTitle;
+@property (strong) NSTextField   *userlandSubtitle;
+@property (strong) NSButton      *userlandInfoButton;
+@property (strong) NSButton      *userlandInstallButton;
+@property (strong) NSArray<NSDictionary *> *pendingUserlandUpdates;
+@property (assign) BOOL           userlandBusy;
+@property (strong) NSTextField   *configExpiryField;
+@property (strong) NSTextField   *slotStatusLabel;
+@property (strong) NSSwitch      *dryRunSwitch;
+@end
+
+@implementation UniXNUUpdaterApp {
+    _Atomic int64_t _mtBytesDone;
+}
+
+- (void)updateMenuBarSymbol:(NSString *)symbolName text:(NSString *)text detail:(NSString *)detail {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (@available(macOS 11.0, *)) {
+            NSString *sym = symbolName.length ? symbolName : @"gear.badge";
+            NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"UniXNU 更新"];
+            if (img) {
+                [img setTemplate:YES];
+                self.statusItem.button.image = img;
+            }
+        }
+        self.statusItem.button.title = text ?: @"";
+        if (self.statusMenuItem && detail.length > 0) {
+            self.statusMenuItem.title = detail;
+            self.statusMenuItem.hidden = NO;
+        } else if (self.statusMenuItem) {
+            self.statusMenuItem.title = @"状态：空闲";
+        }
+    });
+}
+
+- (void)updateMenuBarBadge:(NSString *)badge detail:(NSString *)detail {
+    [self updateMenuBarSymbol:@"gear.badge" text:(badge ?: @"") detail:detail];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    [self parseArgs];
+    [self setupMainMenu];
+    [self setupStatusItem];
+    [self buildWindow];
+    [self showWindow:nil];
+    [self checkForUpdate:nil];
+}
+
+- (void)setupMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"UniXNU 更新"];
+    [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"退出 UniXNU 更新" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+
+    // Standard Edit menu enables Cmd+V / Cmd+C / Cmd+X / Cmd+A / Cmd+Z in all NSTextField & NSSecureTextField controls
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    [editMenu addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"拷贝" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+    [mainMenu addItem:editItem];
+
+    [NSApp setMainMenu:mainMenu];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    return NO;
+}
+
+- (void)parseArgs {
+    self.manifestSource = kDefaultManifestPath;
+    NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
+    for (NSUInteger i = 1; i + 1 < args.count; i++) {
+        if ([args[i] isEqualToString:@"--manifest"]) {
+            self.manifestSource = args[i + 1];
+        }
+    }
+}
+
+static NSString *normalizeGitHubRepo(NSString *raw) {
+    NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) return @"";
+    for (NSString *prefix in @[@"https://github.com/", @"http://github.com/", @"github.com/", @"git@github.com:"]) {
+        if ([[s lowercaseString] hasPrefix:prefix]) {
+            s = [s substringFromIndex:prefix.length];
+            break;
+        }
+    }
+    while ([s hasPrefix:@"/"]) s = [s substringFromIndex:1];
+    while ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
+    if ([s hasSuffix:@".git"]) s = [s substringToIndex:s.length - 4];
+    NSArray<NSString *> *parts = [s componentsSeparatedByString:@"/"];
+    if (parts.count >= 2 && parts[0].length > 0 && parts[1].length > 0) {
+        return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
+    }
+    return s;
+}
+
+- (NSString *)ghUserRepo {
+    return normalizeGitHubRepo([[NSUserDefaults standardUserDefaults] stringForKey:@"ghUserRepo"] ?: @"");
+}
+
+- (NSString *)ghUpstreamRepo {
+    NSString *t = normalizeGitHubRepo([[NSUserDefaults standardUserDefaults] stringForKey:@"ghUpstreamRepo"] ?: @"");
+    return t.length > 0 ? t : kDefaultUpstreamRepo;
+}
+
+- (NSString *)ghWorkflowFile {
+    NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:@"ghWorkflowFile"];
+    NSString *t = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return t.length > 0 ? t : kDefaultWorkflowFile;
+}
+
+- (BOOL)isGitHubChannelSelected {
+    return self.channelPopup.indexOfSelectedItem == 1;
+}
+
+- (void)setupStatusItem {
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"gear.badge" accessibilityDescription:@"UniXNU 更新"];
+        [img setTemplate:YES];
+        self.statusItem.button.image = img;
+    } else {
+        self.statusItem.button.title = @"UniXNU";
+    }
+    NSMenu *menu = [[NSMenu alloc] init];
+    self.statusMenuItem = [[NSMenuItem alloc] initWithTitle:@"状态：正在检查…" action:nil keyEquivalent:@""];
+    self.statusMenuItem.enabled = NO;
+    [menu addItem:self.statusMenuItem];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"打开 UniXNU 更新…" action:@selector(showWindow:) keyEquivalent:@""];
+    [menu addItemWithTitle:@"立即检查更新" action:@selector(checkForUpdate:) keyEquivalent:@"r"];
+    [menu addItemWithTitle:@"配置个人 GitHub 仓库…" action:@selector(openGitHubConfig:) keyEquivalent:@","];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"退出 UniXNU 更新器" action:@selector(terminate:) keyEquivalent:@"q"];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.action != NULL && item.action != @selector(terminate:)) item.target = self;
+    }
+    self.statusItem.menu = menu;
+}
+
+- (IBAction)showWindow:(id)sender {
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeKeyAndOrderFront:nil];
+}
+
+- (void)buildWindow {
+    const CGFloat W = 496.0;
+    const CGFloat H = 538.0;
+    const CGFloat pad = 18.0;
+    const CGFloat cw = W - pad * 2.0; // 460pt
+
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+                                              styleMask:(NSWindowStyleMaskTitled |
+                                                         NSWindowStyleMaskClosable |
+                                                         NSWindowStyleMaskMiniaturizable |
+                                                         NSWindowStyleMaskFullSizeContentView)
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    self.window.title = @"UniXNU 更新 v0.3.4";
+    self.window.titlebarAppearsTransparent = YES;
+    self.window.releasedWhenClosed = NO;
+    [self.window center];
+
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.material = NSVisualEffectMaterialWindowBackground;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateFollowsWindowActiveState;
+    self.window.contentView = bg;
+
+    const CGFloat topY = H - 36.0;
+
+    // ── 1. 顶部卡片：已安装 + 自动检查更新 ───────────────────────────────────
+    NSBox *topCard = makeMacOS27Card(NSMakeRect(pad, topY - 88, cw, 88));
+    self.topCardBox = topCard;
+    [bg addSubview:topCard];
+    NSView *tc = topCard.contentView;
+
+    NSTextField *instL = [NSTextField labelWithString:@"已安装"];
+    instL.frame = NSMakeRect(14, 56, 70, 18);
+    instL.font = [NSFont systemFontOfSize:13.0];
+    [tc addSubview:instL];
+
+    NSTextField *instR = [NSTextField labelWithString:osBuildSummary()];
+    instR.frame = NSMakeRect(86, 56, cw - 124, 18);
+    instR.alignment = NSTextAlignmentRight;
+    instR.font = [NSFont systemFontOfSize:12.0];
+    instR.textColor = [NSColor secondaryLabelColor];
+    [tc addSubview:instR];
+
+    self.currentNotesButton = [[NSButton alloc] initWithFrame:NSMakeRect(cw - 34, 54, 22, 22)];
+    self.currentNotesButton.bordered = NO;
+    self.currentNotesButton.bezelStyle = NSBezelStyleInline;
+    self.currentNotesButton.target = self;
+    self.currentNotesButton.action = @selector(showCurrentVersionNotes:);
+    self.currentNotesButton.toolTip = @"查看当前版本详情与更新内容";
+    if (@available(macOS 11.0, *)) {
+        NSImage *iImg = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:@"当前版本说明"];
+        NSImageSymbolConfiguration *icfg = [NSImageSymbolConfiguration configurationWithPointSize:14.5 weight:NSFontWeightRegular];
+        self.currentNotesButton.image = [iImg imageWithSymbolConfiguration:icfg];
+        self.currentNotesButton.contentTintColor = [NSColor secondaryLabelColor];
+    } else {
+        self.currentNotesButton.title = @"i";
+    }
+    [tc addSubview:self.currentNotesButton];
+
+    [tc addSubview:makeSoftSep(NSMakeRect(14, 44, cw - 28, 0.5))];
+
+    NSTextField *autoL = [NSTextField labelWithString:@"自动检查更新"];
+    autoL.frame = NSMakeRect(14, 13, 140, 18);
+    autoL.font = [NSFont systemFontOfSize:13.0];
+    [tc addSubview:autoL];
+
+    self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(cw - 110, 14, 16, 16)];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    self.spinner.displayedWhenStopped = NO;
+    [tc addSubview:self.spinner];
+
+    self.checkButton = [NSButton buttonWithTitle:@"检查更新" target:self action:@selector(checkForUpdate:)];
+    self.checkButton.bezelStyle = NSBezelStyleRounded;
+    self.checkButton.controlSize = NSControlSizeSmall;
+    self.checkButton.frame = NSMakeRect(cw - 88, 11, 74, 22);
+    [tc addSubview:self.checkButton];
+
+    // ── 2. 主更新卡片（macOS 27 原生「软件更新」风格） ────────────────────────
+    NSBox *updCard = makeMacOS27Card(NSMakeRect(pad, 202, cw, 200));
+    self.updCardBox = updCard;
+    [bg addSubview:updCard];
+    NSView *uc = updCard.contentView;
+
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 144, 42, 42)];
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"gear.badge" accessibilityDescription:@"UniXNU"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:34 weight:NSFontWeightRegular];
+        icon.image = [img imageWithSymbolConfiguration:cfg];
+        icon.contentTintColor = [NSColor controlAccentColor];
+    }
+    [uc addSubview:icon];
+
+    self.updateTitle = [NSTextField labelWithString:@"正在检查 UniXNU 更新…"];
+    self.updateTitle.frame = NSMakeRect(66, 166, cw - 246, 20);
+    self.updateTitle.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+    [uc addSubview:self.updateTitle];
+
+    self.updateSize = [NSTextField labelWithString:@"Xiaomi Pad 7 (uke)"];
+    self.updateSize.frame = NSMakeRect(66, 146, cw - 246, 17);
+    self.updateSize.font = [NSFont systemFontOfSize:11.5];
+    self.updateSize.textColor = [NSColor secondaryLabelColor];
+    self.updateSize.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [uc addSubview:self.updateSize];
+
+    self.cloudBuildButton = [NSButton buttonWithTitle:@"云端构建" target:self action:@selector(triggerCloudBuild:)];
+    self.cloudBuildButton.bezelStyle = NSBezelStyleRounded;
+    self.cloudBuildButton.controlSize = NSControlSizeSmall;
+    self.cloudBuildButton.frame = NSMakeRect(cw - 176, 152, 72, 26);
+    self.cloudBuildButton.hidden = YES;
+    [uc addSubview:self.cloudBuildButton];
+
+    self.updateButton = [NSButton buttonWithTitle:@"立即更新" target:self action:@selector(startUpdate:)];
+    self.updateButton.bezelStyle = NSBezelStyleRounded;
+    self.updateButton.keyEquivalent = @"\r";
+    self.updateButton.frame = NSMakeRect(cw - 98, 151, 84, 28);
+    self.updateButton.enabled = NO;
+    [uc addSubview:self.updateButton];
+
+    [uc addSubview:makeSoftSep(NSMakeRect(14, 134, cw - 28, 0.5))];
+
+    self.notesLabel = [NSTextField wrappingLabelWithString:@""];
+    self.notesLabel.frame = NSMakeRect(14, 48, cw - 28, 78);
+    self.notesLabel.font = [NSFont systemFontOfSize:12.0];
+    self.notesLabel.textColor = [NSColor labelColor];
+    self.notesLabel.maximumNumberOfLines = 5;
+    self.notesLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    [uc addSubview:self.notesLabel];
+
+    self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(14, 29, cw - 28, 10)];
+    self.progressBar.style = NSProgressIndicatorStyleBar;
+    self.progressBar.indeterminate = NO;
+    self.progressBar.minValue = 0.0;
+    self.progressBar.maxValue = 100.0;
+    self.progressBar.hidden = YES;
+    [uc addSubview:self.progressBar];
+
+    self.progressLabel = [NSTextField labelWithString:@""];
+    self.progressLabel.frame = NSMakeRect(14, 10, cw - 28, 16);
+    self.progressLabel.font = [NSFont systemFontOfSize:11.5];
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    [uc addSubview:self.progressLabel];
+
+    // ── 2.5 用户态组件更新卡片（对标 macOS「其他可用更新 / 系统组件更新」） ────
+    NSBox *ulCard = makeMacOS27Card(NSMakeRect(pad, 202, cw, 68));
+    ulCard.hidden = YES;
+    self.userlandCardBox = ulCard;
+    [bg addSubview:ulCard];
+    NSView *ulc = ulCard.contentView;
+
+    NSImageView *ulIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 18, 32, 32)];
+    if (@available(macOS 11.0, *)) {
+        NSImage *uimg = [NSImage imageWithSystemSymbolName:@"puzzlepiece.extension" accessibilityDescription:@"用户态更新"];
+        NSImageSymbolConfiguration *ucfg = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightRegular];
+        ulIcon.image = [uimg imageWithSymbolConfiguration:ucfg];
+        ulIcon.contentTintColor = [NSColor controlAccentColor];
+    }
+    [ulc addSubview:ulIcon];
+
+    self.userlandTitle = [NSTextField labelWithString:@"其他可用更新"];
+    self.userlandTitle.frame = NSMakeRect(56, 36, cw - 178, 18);
+    self.userlandTitle.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    self.userlandTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    [ulc addSubview:self.userlandTitle];
+
+    self.userlandSubtitle = [NSTextField labelWithString:@""];
+    self.userlandSubtitle.frame = NSMakeRect(56, 16, cw - 178, 16);
+    self.userlandSubtitle.font = [NSFont systemFontOfSize:11.5];
+    self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
+    self.userlandSubtitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    [ulc addSubview:self.userlandSubtitle];
+
+    self.userlandInfoButton = [[NSButton alloc] initWithFrame:NSMakeRect(cw - 116, 23, 22, 22)];
+    self.userlandInfoButton.bordered = NO;
+    self.userlandInfoButton.bezelStyle = NSBezelStyleInline;
+    self.userlandInfoButton.target = self;
+    self.userlandInfoButton.action = @selector(showUserlandDetails:);
+    self.userlandInfoButton.toolTip = @"查看用户态组件更新详情";
+    if (@available(macOS 11.0, *)) {
+        NSImage *uiImg = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:@"用户态详情"];
+        NSImageSymbolConfiguration *uicfg = [NSImageSymbolConfiguration configurationWithPointSize:14.0 weight:NSFontWeightRegular];
+        self.userlandInfoButton.image = [uiImg imageWithSymbolConfiguration:uicfg];
+        self.userlandInfoButton.contentTintColor = [NSColor secondaryLabelColor];
+    } else {
+        self.userlandInfoButton.title = @"i";
+    }
+    [ulc addSubview:self.userlandInfoButton];
+
+    self.userlandInstallButton = [NSButton buttonWithTitle:@"立即安装" target:self action:@selector(installUserlandUpdates:)];
+    self.userlandInstallButton.bezelStyle = NSBezelStyleRounded;
+    self.userlandInstallButton.controlSize = NSControlSizeSmall;
+    self.userlandInstallButton.frame = NSMakeRect(cw - 88, 22, 74, 24);
+    [ulc addSubview:self.userlandInstallButton];
+
+    // ── 3. 底部配置卡片（更新通道 + LUN4 槽位/历史回退 + A/B 演练模式） ─────────
+    NSBox *cfgCard = makeMacOS27Card(NSMakeRect(pad, 54, cw, 134));
+    self.cfgCardBox = cfgCard;
+    [bg addSubview:cfgCard];
+    NSView *cc = cfgCard.contentView;
+
+    NSTextField *chL = [NSTextField labelWithString:@"更新通道"];
+    chL.frame = NSMakeRect(14, 101, 80, 18);
+    chL.font = [NSFont systemFontOfSize:13.0];
+    [cc addSubview:chL];
+
+    self.channelPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(cw - 266, 97, 190, 24) pullsDown:NO];
+    self.channelPopup.controlSize = NSControlSizeSmall;
+    [self.channelPopup addItemsWithTitles:@[@"本地局域网源", @"GitHub Actions (个人仓库)"]];
+    NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
+    if (savedCh == 1 && [self ghUserRepo].length > 0) {
+        [self.channelPopup selectItemAtIndex:1];
+    }
+    self.channelPopup.target = self;
+    self.channelPopup.action = @selector(channelChanged:);
+    [cc addSubview:self.channelPopup];
+
+    self.configRepoButton = [NSButton buttonWithTitle:@"配置…" target:self action:@selector(openGitHubConfig:)];
+    self.configRepoButton.bezelStyle = NSBezelStyleRounded;
+    self.configRepoButton.controlSize = NSControlSizeSmall;
+    self.configRepoButton.frame = NSMakeRect(cw - 70, 98, 56, 22);
+    [cc addSubview:self.configRepoButton];
+
+    [cc addSubview:makeSoftSep(NSMakeRect(14, 89, cw - 28, 0.5))];
+
+    NSTextField *slotL = [NSTextField labelWithString:@"UFS 启动槽位"];
+    slotL.frame = NSMakeRect(14, 57, 94, 18);
+    slotL.font = [NSFont systemFontOfSize:13.0];
+    [cc addSubview:slotL];
+
+    self.slotStatusLabel = [NSTextField labelWithString:@""];
+    self.slotStatusLabel.frame = NSMakeRect(110, 57, cw - 208, 18);
+    self.slotStatusLabel.alignment = NSTextAlignmentRight;
+    self.slotStatusLabel.font = [NSFont systemFontOfSize:12.0];
+    self.slotStatusLabel.textColor = [NSColor secondaryLabelColor];
+    [cc addSubview:self.slotStatusLabel];
+    [self refreshSlotStatus];
+
+    self.historyButton = [NSButton buttonWithTitle:@"历史回退…" target:self action:@selector(openHistoryRollback:)];
+    self.historyButton.bezelStyle = NSBezelStyleRounded;
+    self.historyButton.controlSize = NSControlSizeSmall;
+    self.historyButton.frame = NSMakeRect(cw - 92, 55, 78, 22);
+    [cc addSubview:self.historyButton];
+
+    [cc addSubview:makeSoftSep(NSMakeRect(14, 45, cw - 28, 0.5))];
+
+    NSTextField *abL = [NSTextField labelWithString:@"A/B 备用槽位演练模式"];
+    abL.frame = NSMakeRect(14, 13, 210, 18);
+    abL.font = [NSFont systemFontOfSize:13.0];
+    [cc addSubview:abL];
+
+    self.dryRunSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(cw - 54, 11, 40, 22)];
+    self.dryRunSwitch.state = NSControlStateValueOn;
+    self.dryRunSwitch.target = self;
+    self.dryRunSwitch.action = @selector(dryRunToggled:);
+    [cc addSubview:self.dryRunSwitch];
+
+    // ── 4. 底部注释（可点击 GitHub 作者链接 + 免费防骗声明） ───────────────────
+    NSButton *authorBtn = [[NSButton alloc] initWithFrame:NSMakeRect(pad, 28, cw, 18)];
+    authorBtn.bordered = NO;
+    authorBtn.bezelStyle = NSBezelStyleInline;
+    authorBtn.target = self;
+    authorBtn.action = @selector(openAuthorGitHub:);
+    authorBtn.toolTip = @"打开 https://github.com/TongHuaQWQ/UniXNU-Updater";
+    NSMutableParagraphStyle *aps = [[NSMutableParagraphStyle alloc] init];
+    aps.alignment = NSTextAlignmentCenter;
+    authorBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"GitHub · @TongHuaQWQ"
+                                                                attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor linkColor],
+        NSParagraphStyleAttributeName: aps
+    }];
+    [bg addSubview:authorBtn];
+
+    NSTextField *freeNote = [NSTextField labelWithString:@"本软件完全免费开源，请勿付费购买，谨防上当受骗"];
+    freeNote.frame = NSMakeRect(pad, 10, cw, 15);
+    freeNote.alignment = NSTextAlignmentCenter;
+    freeNote.font = [NSFont systemFontOfSize:10.5];
+    freeNote.textColor = [NSColor tertiaryLabelColor];
+    [bg addSubview:freeNote];
+
+    [self updateChannelUI];
+}
+
+- (IBAction)openAuthorGitHub:(id)sender {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/TongHuaQWQ/UniXNU-Updater"]];
+}
+
+- (void)setUserlandCardVisible:(BOOL)visible {
+    BOOL wasVisible = !self.userlandCardBox.hidden;
+    if (wasVisible == visible) return;
+    const CGFloat pad = 18.0, cw = 460.0;
+    const CGFloat newH = visible ? 620.0 : 538.0;
+    NSRect wf = self.window.frame;
+    CGFloat dh = newH - wf.size.height;
+    wf.origin.y -= dh;
+    wf.size.height = newH;
+    self.userlandCardBox.hidden = !visible;
+    [self.window setFrame:wf display:YES animate:YES];
+    self.window.contentView.frame = NSMakeRect(0, 0, 496.0, newH);
+    const CGFloat topY = newH - 36.0;
+    self.topCardBox.frame = NSMakeRect(pad, topY - 88.0, cw, 88.0);
+    self.updCardBox.frame = NSMakeRect(pad, visible ? 284.0 : 202.0, cw, 200.0);
+    self.userlandCardBox.frame = NSMakeRect(pad, 202.0, cw, 68.0);
+    self.cfgCardBox.frame = NSMakeRect(pad, 54.0, cw, 134.0);
+}
+
+- (void)evaluateUserlandUpdatesFromManifest:(NSDictionary *)json {
+    NSArray *items = [json[@"userland_updates"] isKindOfClass:[NSArray class]] ? json[@"userland_updates"] : nil;
+    if (items.count == 0) {
+        self.pendingUserlandUpdates = nil;
+        [self setUserlandCardVisible:NO];
+        return;
+    }
+    NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
+    int64_t totalBytes = 0;
+    for (NSDictionary *item in items) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *path = item[@"install_path"] ?: @"";
+        NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
+        if (path.length == 0) continue;
+        NSString *diskSha = [[sha256OfFile(path) lowercaseString] ?: @"" copy];
+        if (wantSha.length == 64 && [diskSha isEqualToString:wantSha]) {
+            continue; // Already up to date on disk!
+        }
+        [pending addObject:item];
+        totalBytes += [item[@"size_bytes"] longLongValue];
+    }
+    self.pendingUserlandUpdates = pending;
+    if (pending.count == 0) {
+        [self setUserlandCardVisible:NO];
+        return;
+    }
+    NSDictionary *first = pending.firstObject;
+    NSString *firstName = first[@"name"] ?: @"用户态组件";
+    NSString *firstVer = first[@"version"] ?: @"";
+    NSString *sizeStr = totalBytes >= 1048576
+        ? [NSString stringWithFormat:@"%.1f MB", (double)totalBytes / 1048576.0]
+        : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)totalBytes / 1024.0)];
+    if (pending.count == 1) {
+        self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新 · %@", firstName];
+        self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
+    } else {
+        self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项用户态组件）", (unsigned long)pending.count];
+        self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 免重启热更新", firstName, sizeStr];
+    }
+    self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
+    self.userlandInstallButton.title = @"立即安装";
+    self.userlandInstallButton.enabled = !self.userlandBusy;
+    [self setUserlandCardVisible:YES];
+}
+
+- (IBAction)showUserlandDetails:(id)sender {
+    if (self.pendingUserlandUpdates.count == 0) return;
+    NSMutableString *md = [NSMutableString string];
+    for (NSDictionary *item in self.pendingUserlandUpdates) {
+        NSString *name = item[@"name"] ?: @"组件";
+        NSString *ver  = item[@"version"] ?: @"";
+        NSString *path = item[@"install_path"] ?: @"";
+        NSString *notes = item[@"notes"] ?: @"优化与稳定性修复";
+        [md appendFormat:@"### %@ (%@)\n", name, ver];
+        [md appendFormat:@"- 安装路径：`%@`\n", path];
+        [md appendFormat:@"- %@\n\n", notes];
+    }
+    const CGFloat sw = 420.0, sh = 310.0, spad = 18.0, scw = sw - spad * 2.0;
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, sw, sh)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    sheet.titlebarAppearsTransparent = YES;
+    sheet.titleVisibility = NSWindowTitleHidden;
+    self.versionInfoSheet = sheet;
+
+    NSVisualEffectView *vfx = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, sw, sh)];
+    vfx.material = NSVisualEffectMaterialSheet;
+    vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vfx.state = NSVisualEffectStateActive;
+    sheet.contentView = vfx;
+
+    NSTextField *t = [NSTextField labelWithString:@"用户态组件更新详情（免重启热更新）"];
+    t.frame = NSMakeRect(spad, sh - 40, scw, 20);
+    t.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+    [vfx addSubview:t];
+
+    NSBox *card = makeMacOS27Card(NSMakeRect(spad, 54, scw, sh - 104));
+    [vfx addSubview:card];
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 8, scw - 20, sh - 120)];
+    sv.hasVerticalScroller = YES;
+    sv.drawsBackground = NO;
+    sv.borderType = NSNoBorder;
+    NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scw - 34, sh - 120)];
+    tv.editable = NO;
+    tv.drawsBackground = NO;
+    [tv.textStorage setAttributedString:renderMarkdownAttributedString(md, 12.0)];
+    sv.documentView = tv;
+    [card.contentView addSubview:sv];
+
+    NSButton *doneBtn = [NSButton buttonWithTitle:@"完成" target:self action:@selector(closeVersionInfoSheet:)];
+    doneBtn.bezelStyle = NSBezelStyleRounded;
+    doneBtn.keyEquivalent = @"\r";
+    doneBtn.frame = NSMakeRect(sw - spad - 76, 14, 76, 28);
+    [vfx addSubview:doneBtn];
+
+    [self.window beginSheet:sheet completionHandler:nil];
+}
+
+static BOOL isAllowedUserlandInstallPath(NSString *path) {
+    if (![path isKindOfClass:[NSString class]]) return NO;
+    // Strict exact-path allowlist (no loose prefixes or path traversal).
+    static NSSet<NSString *> *allowed = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowed = [NSSet setWithArray:@[
+            @"/usr/local/bin/uke-rotationsync",
+            @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
+        ]];
+    });
+    return [allowed containsObject:path];
+}
+
+static BOOL isAllowedUserlandMode(NSString *mode) {
+    return [mode isEqualToString:@"0755"] || [mode isEqualToString:@"0644"];
+}
+
+static BOOL isAllowedUserlandService(NSString *svc) {
+    if (svc.length == 0) return YES;
+    return [svc isEqualToString:@"system/com.uke.rotationsync"];
+}
+
+static BOOL isValidSha256Hex(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length != 64) return NO;
+    for (NSUInteger i = 0; i < 64; i++) {
+        unichar c = [s characterAtIndex:i];
+        BOOL ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
+static BOOL verifyAdHocCodeSignature(NSString *path) {
+    NSTask *t = [[NSTask alloc] init];
+    t.launchPath = @"/usr/bin/codesign";
+    t.arguments = @[@"--verify", @"--strict", path];
+    t.standardOutput = [NSPipe pipe];
+    t.standardError = [NSPipe pipe];
+    @try {
+        [t launch];
+        [t waitUntilExit];
+        return (t.terminationStatus == 0);
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
+static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char *const argv[]) {
+    FILE *pipe = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    OSStatus est = AuthorizationExecuteWithPrivileges(auth, toolPath, kAuthorizationFlagDefaults, (char *const *)argv, &pipe);
+#pragma clang diagnostic pop
+    if (pipe) {
+        char buf[256];
+        while (fgets(buf, sizeof(buf), pipe) != NULL) {}
+        int rc = pclose(pipe);
+        if (est == errAuthorizationSuccess && rc != 0) {
+            return errAuthorizationInternal;
+        }
+    }
+    return est;
+}
+
+- (IBAction)installUserlandUpdates:(id)sender {
+    if (self.userlandBusy || self.pendingUserlandUpdates.count == 0) return;
+    NSArray<NSDictionary *> *items = [self.pendingUserlandUpdates copy];
+    BOOL isGitHubMode = [self isGitHubChannelSelected];
+    self.userlandBusy = YES;
+    self.userlandInstallButton.enabled = NO;
+    self.userlandInstallButton.title = @"授权中…";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AuthorizationRef auth = NULL;
+        OSStatus st = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth);
+        if (st == errAuthorizationSuccess) {
+            AuthorizationItem right = { kAuthorizationRightExecute, 0, NULL, 0 };
+            AuthorizationRights rights = { 1, &right };
+            AuthorizationFlags flags = kAuthorizationFlagDefaults | kAuthorizationFlagInteractionAllowed | kAuthorizationFlagPreAuthorize | kAuthorizationFlagExtendRights;
+            st = AuthorizationCopyRights(auth, &rights, NULL, flags, NULL);
+        }
+        if (st != errAuthorizationSuccess || !auth) {
+            if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.userlandBusy = NO;
+                self.userlandInstallButton.enabled = YES;
+                self.userlandInstallButton.title = @"立即安装";
+                self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
+                self.userlandSubtitle.stringValue = (st == errAuthorizationCanceled) ? @"已取消密码授权" : @"密码授权未通过";
+            });
+            return;
+        }
+
+        // Private 0700 per-run staging directory (prevents /tmp symlink / TOCTOU races).
+        NSString *cacheBase = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/org.unixnu.ota/userland-stage"];
+        NSString *stageDir = [cacheBase stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+        [[NSFileManager defaultManager] createDirectoryAtPath:stageDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @(0700)}
+                                                        error:nil];
+        NSString *errMsg = nil;
+        NSUInteger installedCount = 0;
+
+        for (NSDictionary *item in items) {
+            NSString *name = item[@"name"] ?: @"组件";
+            NSString *urlStr = item[@"url"] ?: @"";
+            NSString *dstPath = item[@"install_path"] ?: @"";
+            NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
+            NSString *mode = item[@"mode"] ?: @"0755";
+            NSString *svc = item[@"restart_service"] ?: @"";
+
+            if (!isAllowedUserlandInstallPath(dstPath)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
+                break;
+            }
+            if (!isAllowedUserlandMode(mode)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
+                break;
+            }
+            if (!isAllowedUserlandService(svc)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：服务不在白名单内 (%@)", svc];
+                break;
+            }
+            if (!isValidSha256Hex(wantSha)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 SHA-256 校验值", name];
+                break;
+            }
+            if (isGitHubMode && ![urlStr hasPrefix:@"https://"]) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：云端模式仅允许 HTTPS 下载 (%@)", name];
+                break;
+            }
+            struct stat dstSt;
+            if (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：目标路径为符号链接 (%@)", dstPath];
+                break;
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.userlandInstallButton.title = @"安装中…";
+                self.userlandSubtitle.textColor = [NSColor systemOrangeColor];
+                self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"正在下载并校验 %@…", name];
+            });
+
+            NSData *blob = nil;
+            if ([urlStr hasPrefix:@"https://"] || (!isGitHubMode && [urlStr hasPrefix:@"http://"])) {
+                NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]
+                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                 timeoutInterval:20.0];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSData *dl = nil;
+                [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+                    if (!e && d && hr.statusCode == 200) dl = d;
+                    dispatch_semaphore_signal(sem);
+                }] resume];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                blob = dl;
+            } else if (!isGitHubMode && [urlStr hasPrefix:@"file://"]) {
+                blob = [NSData dataWithContentsOfURL:[NSURL URLWithString:urlStr]];
+            } else {
+                errMsg = [NSString stringWithFormat:@"安全拦截：不支持的来源协议 (%@)", name];
+                break;
+            }
+            if (!blob || blob.length == 0 || blob.length > (32 * 1024 * 1024)) {
+                errMsg = [NSString stringWithFormat:@"下载 %@ 失败或体积异常", name];
+                break;
+            }
+            NSString *tmpPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.bin", (unsigned long)installedCount]];
+            if (![blob writeToFile:tmpPath options:NSDataWritingAtomic error:nil]) {
+                errMsg = [NSString stringWithFormat:@"暂存 %@ 失败", name];
+                break;
+            }
+            NSString *gotSha = [sha256OfFile(tmpPath) lowercaseString] ?: @"";
+            if (![gotSha isEqualToString:wantSha]) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
+                break;
+            }
+            if ([mode isEqualToString:@"0755"] && !verifyAdHocCodeSignature(tmpPath)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
+                break;
+            }
+
+            // Direct argv[] execution (NO /bin/sh -c, zero shell injection surface!).
+            char *instArgs[] = {
+                "-m", (char *)mode.UTF8String,
+                "-o", "root",
+                "-g", "wheel",
+                (char *)tmpPath.fileSystemRepresentation,
+                (char *)dstPath.fileSystemRepresentation,
+                NULL
+            };
+            OSStatus est = runRootBinary(auth, "/usr/bin/install", instArgs);
+            if (est != errAuthorizationSuccess) {
+                errMsg = [NSString stringWithFormat:@"安装 %@ 失败 (err=%d)", name, (int)est];
+                break;
+            }
+            if (svc.length > 0) {
+                char *kcArgs[] = { "kickstart", "-k", (char *)svc.UTF8String, NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
+            }
+            installedCount++;
+        }
+
+        AuthorizationFree(auth, kAuthorizationFlagDefaults);
+        [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.userlandBusy = NO;
+            if (errMsg) {
+                self.userlandInstallButton.enabled = YES;
+                self.userlandInstallButton.title = @"重试";
+                self.userlandSubtitle.textColor = [NSColor systemRedColor];
+                self.userlandSubtitle.stringValue = errMsg;
+            } else {
+                self.pendingUserlandUpdates = nil;
+                self.userlandInstallButton.enabled = NO;
+                self.userlandInstallButton.title = @"已安装";
+                self.userlandSubtitle.textColor = [NSColor systemGreenColor];
+                self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"✓ 已完成 %lu 项用户态组件热更新（无需重启，已生效）", (unsigned long)installedCount];
+                [self postNotification:@"UniXNU 用户态组件已更新"
+                                  body:[NSString stringWithFormat:@"已完成 %lu 项组件安装并立即生效，无需重启。", (unsigned long)installedCount]];
+            }
+        });
+    });
+}
+
+- (void)updateChannelUI {
+    BOOL gh = [self isGitHubChannelSelected];
+    self.cloudBuildButton.hidden = !gh;
+    self.historyButton.enabled = gh && (self.ghSuccessfulRuns.count > 0);
+}
+
+- (IBAction)closeVersionInfoSheet:(id)sender {
+    if (self.versionInfoSheet) {
+        [self.window endSheet:self.versionInfoSheet];
+        self.versionInfoSheet = nil;
+    }
+}
+
+- (IBAction)showCurrentVersionNotes:(id)sender {
+    BOOL ok = NO, unboot = NO;
+    NSString *act = nil, *tgt = nil;
+    otaSlotSummary(&ok, &act, &tgt, &unboot);
+    NSString *rawSlots = sysctlString("kern.unixnu_ota_slots");
+    NSString *kver = @"未知";
+    NSString *bootlun = @"";
+    for (NSString *tok in [rawSlots componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if ([tok hasPrefix:@"ver="]) kver = [tok substringFromIndex:4];
+        else if ([tok hasPrefix:@"bootlun="]) bootlun = [tok substringFromIndex:8];
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *lastVer = [ud stringForKey:@"lastFlashedVersion"] ?: @"";
+    NSString *lastSha = [ud stringForKey:@"lastFlashedSha256"] ?: @"";
+    NSString *lastNotes = [ud stringForKey:@"lastFlashedNotes"] ?: @"";
+    NSString *shortSha = lastSha.length >= 16 ? [lastSha substringToIndex:16] : (lastSha.length ? lastSha : @"—");
+
+    NSString *notes = lastNotes;
+    if (notes.length == 0 && [self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
+        NSArray *hist = [self.upstreamChangelogJson[@"history"] isKindOfClass:[NSArray class]] ? self.upstreamChangelogJson[@"history"] : nil;
+        for (NSDictionary *item in hist) {
+            NSString *v = item[@"version"] ?: @"";
+            if ((lastVer.length && [v isEqualToString:lastVer]) || [v isEqualToString:kver]) {
+                notes = item[@"notes"] ?: @"";
+                break;
+            }
+        }
+        if (notes.length == 0) {
+            NSDictionary *lat = self.upstreamChangelogJson[@"latest"];
+            if ([lat isKindOfClass:[NSDictionary class]]) notes = lat[@"notes"] ?: @"";
+        }
+    }
+    if (notes.length == 0) {
+        notes = @"• 原生 16 KiB 页模式 macOS 27.3 (26C5035r)，7.2 GiB 动态内存与官方 8/8 加密 Swap\n"
+                @"• SM7675 Cortex-X4 双闸门调度 + EL0 SSBS=1 + 硬件加密（CPU 1,302 / 3,925）\n"
+                @"• Adreno 732 NativeMetal 图形加速（Metal 10,516）+ SM7675 VPU 444 MHz 硬件解码\n"
+                @"• DPU 9.x 3 层硬件叠加 + UBWC 4.0 + 硬件 VSync + 144 Hz / HiDPI + 自动亮度与原彩\n"
+                @"• QSEED4 v3.2 硬件缩放 + 光标 DMA0 归一化 + uke-rotationsync 四向自动旋转\n"
+                @"• WCN6750 Wi-Fi/蓝牙、内建四扬声器、USB OTG、原生触控/键盘套、Gunyah EL2 虚拟化";
+    }
+
+    NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.3.1";
+    NSString *displayVer = lastVer.length ? lastVer : kver;
+
+    const CGFloat sw = 444.0, sh = 472.0, spad = 20.0, scw = sw - spad * 2.0;
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, sw, sh)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    sheet.titlebarAppearsTransparent = YES;
+    sheet.titleVisibility = NSWindowTitleHidden;
+    self.versionInfoSheet = sheet;
+
+    NSVisualEffectView *vfx = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, sw, sh)];
+    vfx.material = NSVisualEffectMaterialSheet;
+    vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vfx.state = NSVisualEffectStateActive;
+    sheet.contentView = vfx;
+
+    // 1. Hero Header (macOS About / HyperOS card header style)
+    NSBox *iconBadge = [[NSBox alloc] initWithFrame:NSMakeRect((sw - 54.0) / 2.0, sh - 76.0, 54.0, 54.0)];
+    iconBadge.boxType = NSBoxCustom;
+    iconBadge.cornerRadius = 14.0;
+    iconBadge.borderWidth = 0.5;
+    iconBadge.borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
+    iconBadge.fillColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.12];
+    iconBadge.contentViewMargins = NSZeroSize;
+    [vfx addSubview:iconBadge];
+
+    NSImageView *heroIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(7, 7, 40, 40)];
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"cpu" accessibilityDescription:@"UniXNU"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:28 weight:NSFontWeightMedium];
+        heroIcon.image = [img imageWithSymbolConfiguration:cfg];
+        heroIcon.contentTintColor = [NSColor controlAccentColor];
+    }
+    [iconBadge.contentView addSubview:heroIcon];
+
+    NSTextField *heroTitle = [NSTextField labelWithString:[NSString stringWithFormat:@"UniXNU 16K · %@", displayVer]];
+    heroTitle.frame = NSMakeRect(spad, sh - 108.0, scw, 26.0);
+    heroTitle.alignment = NSTextAlignmentCenter;
+    heroTitle.font = [NSFont systemFontOfSize:19.0 weight:NSFontWeightBold];
+    [vfx addSubview:heroTitle];
+
+    NSTextField *heroSub = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · 更新器 v%@", osBuildSummary(), appVer]];
+    heroSub.frame = NSMakeRect(spad, sh - 128.0, scw, 16.0);
+    heroSub.alignment = NSTextAlignmentCenter;
+    heroSub.font = [NSFont systemFontOfSize:11.5];
+    heroSub.textColor = [NSColor secondaryLabelColor];
+    [vfx addSubview:heroSub];
+
+    // 2. Spec Summary Card (3 clean key-value rows)
+    NSBox *specCard = makeMacOS27Card(NSMakeRect(spad, sh - 234.0, scw, 94.0));
+    [vfx addSubview:specCard];
+    NSView *sc = specCard.contentView;
+
+    NSArray<NSArray<NSString *> *> *rows = @[
+        @[@"设备平台", @"Xiaomi Pad 7 (uke · SM7675 / Adreno 732)"],
+        @[@"当前启动槽", [NSString stringWithFormat:@"槽位 %@%@ · 内核 %@",
+                      act.length ? [act uppercaseString] : @"?",
+                      bootlun.length ? [NSString stringWithFormat:@" (LUN%@)", bootlun] : @"",
+                      kver]],
+        @[@"镜像校验", [NSString stringWithFormat:@"SHA-256 %@…", shortSha]]
+    ];
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        CGFloat y = 66.0 - (CGFloat)i * 30.0;
+        NSTextField *kl = [NSTextField labelWithString:rows[i][0]];
+        kl.frame = NSMakeRect(14, y, 86, 17);
+        kl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+        kl.textColor = [NSColor labelColor];
+        [sc addSubview:kl];
+
+        NSTextField *vl = [NSTextField labelWithString:rows[i][1]];
+        vl.frame = NSMakeRect(102, y, scw - 116, 17);
+        vl.alignment = NSTextAlignmentRight;
+        vl.font = [NSFont systemFontOfSize:12.0];
+        vl.textColor = [NSColor secondaryLabelColor];
+        [sc addSubview:vl];
+
+        if (i + 1 < rows.count) {
+            [sc addSubview:makeSoftSep(NSMakeRect(14, y - 7.0, scw - 28, 0.5))];
+        }
+    }
+
+    // 3. Release Notes Card (borderless transparent scrollable typography)
+    NSBox *notesCard = makeMacOS27Card(NSMakeRect(spad, 54.0, scw, 172.0));
+    [vfx addSubview:notesCard];
+    NSView *nc = notesCard.contentView;
+
+    NSTextField *ncTitle = [NSTextField labelWithString:@"更新内容与核心特性"];
+    ncTitle.frame = NSMakeRect(14, 146, scw - 28, 17);
+    ncTitle.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    ncTitle.textColor = [NSColor secondaryLabelColor];
+    [nc addSubview:ncTitle];
+
+    [nc addSubview:makeSoftSep(NSMakeRect(14, 138, scw - 28, 0.5))];
+
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 8, scw - 20, 124)];
+    sv.hasVerticalScroller = YES;
+    sv.drawsBackground = NO;
+    sv.borderType = NSNoBorder;
+
+    NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scw - 34, 124)];
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.drawsBackground = NO;
+    tv.textContainerInset = NSMakeSize(4, 4);
+    NSAttributedString *attr = renderMarkdownAttributedString(notes, 12.0);
+    [tv.textStorage setAttributedString:attr];
+    sv.documentView = tv;
+    [nc addSubview:sv];
+
+    // 4. Footer Done button
+    NSButton *doneBtn = [NSButton buttonWithTitle:@"完成" target:self action:@selector(closeVersionInfoSheet:)];
+    doneBtn.bezelStyle = NSBezelStyleRounded;
+    doneBtn.keyEquivalent = @"\r";
+    doneBtn.frame = NSMakeRect(sw - spad - 80.0, 14.0, 80.0, 28.0);
+    [vfx addSubview:doneBtn];
+
+    [self.window beginSheet:sheet completionHandler:nil];
+}
+
+- (IBAction)openHistoryRollback:(id)sender {
+    if (self.busy || self.readyToReboot) return;
+    if (self.ghSuccessfulRuns.count == 0) {
+        NSAlert *a = [[NSAlert alloc] init];
+        a.messageText = @"暂无可回退的云端历史构建";
+        a.informativeText = @"请先切换到「GitHub Actions (个人仓库)」并至少完成一次成功构建，即可在这里选择任意历史构建产物一键回退。";
+        [a addButtonWithTitle:@"好"];
+        [a beginSheetModalForWindow:self.window completionHandler:nil];
+        return;
+    }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"历史版本回退 / 切换";
+    alert.informativeText = @"从你个人仓库最近的 GitHub Actions 成功构建中选择任意历史版本。回退将写入非活动备用槽位，不影响当前健康系统槽。";
+
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 64)];
+    NSTextField *lbl = [NSTextField labelWithString:@"选择历史构建版本："];
+    lbl.frame = NSMakeRect(0, 42, 420, 18);
+    lbl.font = [NSFont systemFontOfSize:12.0];
+    NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 10, 420, 26) pullsDown:NO];
+    for (NSDictionary *r in self.ghSuccessfulRuns) {
+        NSString *rnum = [NSString stringWithFormat:@"%@", r[@"run_number"] ?: @"?"];
+        NSString *sha = r[@"head_sha"] ?: @"";
+        NSString *shortSha = sha.length >= 7 ? [sha substringToIndex:7] : sha;
+        NSString *branch = r[@"head_branch"] ?: @"main";
+        NSString *dt = r[@"created_at"] ?: @"";
+        if (dt.length >= 16) dt = [[dt substringToIndex:16] stringByReplacingOccurrencesOfString:@"T" withString:@" "];
+        NSString *title = [NSString stringWithFormat:@"Run #%@ · %@ (%@) · %@", rnum, branch, shortSha, dt];
+        [pop addItemWithTitle:title];
+    }
+    [box addSubview:lbl];
+    [box addSubview:pop];
+    alert.accessoryView = box;
+    [alert addButtonWithTitle:@"加载此版本准备回退"];
+    [alert addButtonWithTitle:@"取消"];
+
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
+        if (resp != NSAlertFirstButtonReturn) return;
+        NSInteger idx = pop.indexOfSelectedItem;
+        if (idx < 0 || (NSUInteger)idx >= self.ghSuccessfulRuns.count) return;
+        NSDictionary *chosen = self.ghSuccessfulRuns[(NSUInteger)idx];
+        NSString *repo = [self ghUserRepo];
+        NSString *pat = loadGitHubPAT();
+        if (!repo.length || !pat.length) return;
+        self.forceRollbackSelection = YES;
+        [self.spinner startAnimation:nil];
+        self.progressLabel.textColor = [NSColor systemOrangeColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"正在加载历史构建 Run #%@ 的产物清单…", chosen[@"run_number"]];
+        NSString *sha = chosen[@"head_sha"] ?: @"";
+        NSString *shortSha = sha.length >= 7 ? [sha substringToIndex:7] : sha;
+        NSString *verLabel = [NSString stringWithFormat:@"回退 Run #%@ (%@)", chosen[@"run_number"], shortSha];
+        NSString *notes = [NSString stringWithFormat:@"历史回退版本：Run #%@（分支 %@ · 提交 %@ · 构建时间 %@）\n将安全写入非活动备用槽并核验，重启后生效。",
+                           chosen[@"run_number"], chosen[@"head_branch"] ?: @"main", shortSha, chosen[@"created_at"] ?: @""];
+        [self fetchArtifactsForRun:chosen repo:repo pat:pat upVer:verLabel upNotes:notes activeRun:nil notify:NO];
+    }];
+}
+
+- (IBAction)setQuickExpiryDays:(NSButton *)sender {
+    NSInteger days = sender.tag;
+    NSDate *dt = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)days * 86400.0];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat = @"yyyy-MM-dd";
+    self.configExpiryField.stringValue = [df stringFromDate:dt];
+}
+
+- (IBAction)openGitHubConfig:(id)sender {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"配置个人 GitHub Actions 更新源";
+    alert.informativeText = @"令牌将加密保存在本机（设备绑定 AES-256），不上传第三方。仓库可直接粘贴 GitHub 网址或 owner/repo；点击「?」可查看创建步骤并直达 GitHub。";
+
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 404, 184)];
+
+    NSTextField *l1 = [NSTextField labelWithString:@"我的仓库 (owner/repo):"];
+    l1.frame = NSMakeRect(0, 158, 142, 18);
+    l1.font = [NSFont systemFontOfSize:12.0];
+    NSTextField *fRepo = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 156, 258, 22)];
+    fRepo.placeholderString = @"your-name/UniXNU-uke-macOS";
+    fRepo.stringValue = [self ghUserRepo];
+
+    NSTextField *l2 = [NSTextField labelWithString:@"上游更新源:"];
+    l2.frame = NSMakeRect(0, 126, 142, 18);
+    l2.font = [NSFont systemFontOfSize:12.0];
+    NSTextField *fUp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 124, 258, 22)];
+    fUp.placeholderString = kDefaultUpstreamRepo;
+    fUp.stringValue = [self ghUpstreamRepo];
+
+    NSTextField *l3 = [NSTextField labelWithString:@"构建工作流:"];
+    l3.frame = NSMakeRect(0, 94, 142, 18);
+    l3.font = [NSFont systemFontOfSize:12.0];
+    NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(146, 92, 258, 24)];
+    [fWf addItemsWithObjectValues:@[@"build-kernel-min.yml", @"package.yml", @"build-kernel.yml"]];
+    fWf.stringValue = [self ghWorkflowFile];
+
+    NSTextField *l4 = [NSTextField labelWithString:@"GitHub PAT (加密保存):"];
+    l4.frame = NSMakeRect(0, 60, 142, 18);
+    l4.font = [NSFont systemFontOfSize:12.0];
+    NSSecureTextField *fPat = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(146, 58, 228, 22)];
+    fPat.placeholderString = @"github_pat_... (支持 Command+V)";
+    fPat.stringValue = loadGitHubPAT();
+
+    NSButton *helpBtn = [[NSButton alloc] initWithFrame:NSMakeRect(379, 56, 25, 25)];
+    helpBtn.bezelStyle = NSBezelStyleHelpButton;
+    helpBtn.title = @"";
+    helpBtn.toolTip = @"查看 GitHub PAT 创建步骤并跳转";
+    helpBtn.target = self;
+    helpBtn.action = @selector(showGitHubPATHelp:);
+
+    NSTextField *l5 = [NSTextField labelWithString:@"PAT 到期提醒 (可选):"];
+    l5.frame = NSMakeRect(0, 26, 142, 18);
+    l5.font = [NSFont systemFontOfSize:12.0];
+    NSTextField *fExp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 24, 108, 22)];
+    fExp.placeholderString = @"YYYY-MM-DD";
+    fExp.stringValue = [[NSUserDefaults standardUserDefaults] stringForKey:@"ghPatExpiryDate"] ?: @"";
+    self.configExpiryField = fExp;
+
+    NSButton *b30 = [NSButton buttonWithTitle:@"30天" target:self action:@selector(setQuickExpiryDays:)];
+    b30.bezelStyle = NSBezelStyleRounded; b30.controlSize = NSControlSizeSmall; b30.tag = 30;
+    b30.frame = NSMakeRect(260, 24, 44, 21);
+    NSButton *b90 = [NSButton buttonWithTitle:@"90天" target:self action:@selector(setQuickExpiryDays:)];
+    b90.bezelStyle = NSBezelStyleRounded; b90.controlSize = NSControlSizeSmall; b90.tag = 90;
+    b90.frame = NSMakeRect(308, 24, 44, 21);
+    NSButton *b365 = [NSButton buttonWithTitle:@"1年" target:self action:@selector(setQuickExpiryDays:)];
+    b365.bezelStyle = NSBezelStyleRounded; b365.controlSize = NSControlSizeSmall; b365.tag = 365;
+    b365.frame = NSMakeRect(356, 24, 44, 21);
+
+    NSTextField *tip = [NSTextField labelWithString:@"填上你在 GitHub 选的过期日期，到期前 7 天会自动提醒续期。"];
+    tip.frame = NSMakeRect(146, 2, 258, 16);
+    tip.font = [NSFont systemFontOfSize:10.5];
+    tip.textColor = [NSColor secondaryLabelColor];
+
+    for (NSView *v in @[l1, fRepo, l2, fUp, l3, fWf, l4, fPat, helpBtn, l5, fExp, b30, b90, b365, tip]) [box addSubview:v];
+    alert.accessoryView = box;
+    [alert addButtonWithTitle:@"保存"];
+    [alert addButtonWithTitle:@"取消"];
+
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setObject:normalizeGitHubRepo(fRepo.stringValue) forKey:@"ghUserRepo"];
+        [ud setObject:normalizeGitHubRepo(fUp.stringValue) forKey:@"ghUpstreamRepo"];
+        [ud setObject:[fWf.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+               forKey:@"ghWorkflowFile"];
+        [ud setObject:[fExp.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+               forKey:@"ghPatExpiryDate"];
+        [ud synchronize];
+        saveGitHubPAT(fPat.stringValue);
+        if ([self isGitHubChannelSelected]) {
+            [self checkForUpdate:nil];
+        }
+    }
+    self.configExpiryField = nil;
+}
+
+- (IBAction)showGitHubPATHelp:(id)sender {
+    NSAlert *help = [[NSAlert alloc] init];
+    help.alertStyle = NSAlertStyleInformational;
+    help.messageText = @"如何创建 GitHub PAT 密钥";
+    help.informativeText =
+        @"步骤 1：点下方「打开 GitHub 创建页面」并登录账号。\n\n"
+        @"步骤 2：填写「Token name（令牌名称）」\n"
+        @"   随便起个好记的名字，例如：UniXNU-OTA\n\n"
+        @"步骤 3：选择「Expiration（过期时间）」\n"
+        @"   建议选 90 days 或 Custom（最长 1 年）；回来后顺手点配置里的「90天 / 1年」按钮，到期前 7 天会自动提醒你续期。\n\n"
+        @"步骤 4：设置「Repository access（仓库范围）」\n"
+        @"   点选 Only select repositories → 下拉只勾选你自己的 UniXNU-uke-macOS 仓库。\n\n"
+        @"步骤 5：添加权限（最关键！）\n"
+        @"   在 Permissions 里先点击「+ Add permissions」按钮，勾选并设置：\n"
+        @"   • 仅下载更新：添加 Actions → 设为 Read-only\n"
+        @"   • 启用「一键云端构建」：添加 Actions → Read and write，再添加 Contents → Read and write\n\n"
+        @"步骤 6：滚到页面最底部点绿色「Generate token」（弹出确认再点一次），复制以 github_pat_ 开头的密钥，回来按 Command+V 粘贴保存即可。";
+    [help addButtonWithTitle:@"打开 GitHub 创建页面"];
+    [help addButtonWithTitle:@"我知道了"];
+    if ([help runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/settings/personal-access-tokens/new"]];
+    }
+}
+
+- (void)refreshSlotStatus {
+    BOOL ok = NO, tgtUnboot = NO;
+    NSString *act = nil, *tgt = nil;
+    self.slotStatusLabel.stringValue = otaSlotSummary(&ok, &act, &tgt, &tgtUnboot);
+    self.slotStatusLabel.textColor = ok ? [NSColor systemGreenColor] : [NSColor secondaryLabelColor];
+
+    if (ok && act.length > 0) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSString *pendingSlot = [ud stringForKey:@"pendingTargetSlot"];
+        NSString *pendingVer  = [ud stringForKey:@"pendingVersion"] ?: @"上次更新";
+        if (pendingSlot.length > 0 && !self.readyToReboot) {
+            if ([act isEqualToString:pendingSlot]) {
+                [ud removeObjectForKey:@"pendingTargetSlot"];
+                [ud removeObjectForKey:@"pendingVersion"];
+                [ud synchronize];
+                self.rollbackBanner = nil;
+            } else if (tgtUnboot || ![act isEqualToString:pendingSlot]) {
+                [ud removeObjectForKey:@"pendingTargetSlot"];
+                [ud removeObjectForKey:@"pendingVersion"];
+                [ud removeObjectForKey:@"lastFlashedSha256"];
+                [ud synchronize];
+                self.rollbackBanner = [NSString stringWithFormat:@"更新失败已回滚：%@ 无法启动，已自动回滚至健康槽位 %@",
+                                       pendingVer, [act uppercaseString]];
+                [self postNotification:@"UniXNU 更新失败已回滚"
+                                  body:[NSString stringWithFormat:@"%@ 启动失败，已自动回滚至健康槽位 %@", pendingVer, [act uppercaseString]]];
+            }
+        }
+    }
+}
+
+- (void)postNotification:(NSString *)title body:(NSString *)body {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/osascript";
+    NSString *et = [title stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    NSString *eb = [body stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    task.arguments = @[@"-e", [NSString stringWithFormat:@"display notification \"%@\" with title \"%@\" sound name \"Glass\"", eb, et]];
+    @try { [task launch]; } @catch (NSException *e) {}
+}
+
+- (void)setNotesMarkdown:(NSString *)raw {
+    self.notesLabel.attributedStringValue = renderMarkdownAttributedString(raw ?: @"", 12.0);
+}
+
+- (IBAction)channelChanged:(id)sender {
+    [[NSUserDefaults standardUserDefaults] setInteger:self.channelPopup.indexOfSelectedItem forKey:@"otaChannelIndex"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self updateChannelUI];
+    if (![self isGitHubChannelSelected]) {
+        [self stopCloudBuildPolling];
+        if (!self.busy && !self.readyToReboot) {
+            self.checkButton.enabled = YES;
+            self.cloudBuildButton.enabled = YES;
+            [self.progressBar stopAnimation:nil];
+            self.progressBar.hidden = YES;
+        }
+        [self checkForUpdate:sender];
+    } else if ([self ghUserRepo].length == 0 || loadGitHubPAT().length == 0) {
+        [self openGitHubConfig:nil];
+    } else {
+        [self checkForUpdate:sender];
+    }
+}
+
+- (IBAction)dryRunToggled:(id)sender {
+    if (self.dryRunSwitch.state == NSControlStateValueOff) {
+        if (!kernelSupportsOtaFlash()) {
+            self.dryRunSwitch.state = NSControlStateValueOn;
+            self.progressLabel.textColor = [NSColor secondaryLabelColor];
+            self.progressLabel.stringValue = @"当前内核不支持 LUN4 写盘（需 r82b+），已保持演练模式";
+        } else {
+            self.progressLabel.textColor = [NSColor systemOrangeColor];
+            self.progressLabel.stringValue = kernelSupportsOtaSlotCtrl()
+                ? @"已切换至完整 A/B OTA：写备用槽 → 回读核验 → 切槽重启"
+                : @"已切换至 Stage 2a：仅写非活动备用槽并回读核验（不切槽）";
+        }
+    } else {
+        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+        self.progressLabel.stringValue = @"已开启 A/B 安全演练模式（仅下载暂存，不写盘）";
+    }
+}
+
+// ── GitHub API helpers ──────────────────────────────────────────────────────
+
+- (NSMutableURLRequest *)githubRequest:(NSString *)urlStr method:(NSString *)method pat:(NSString *)pat {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:20.0];
+    req.HTTPMethod = method ?: @"GET";
+    [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+    [req setValue:@"UniXNU-Updater/0.3" forHTTPHeaderField:@"User-Agent"];
+    if (pat.length > 0) {
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", pat] forHTTPHeaderField:@"Authorization"];
+    }
+    return req;
+}
+
+- (void)fetchUpstreamChangelogWithPAT:(NSString *)pat completion:(void (^)(NSString *ver, NSString *notes))done {
+    NSString *up = [self ghUpstreamRepo];
+    NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", up];
+    NSString *relUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", up];
+    NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", up];
+
+    dispatch_group_t grp = dispatch_group_create();
+    __block NSString *jsonVer = nil, *jsonNotes = nil;
+    __block NSString *relVer = nil, *relNotes = nil;
+    __block NSString *upMainSha = nil;
+
+    dispatch_group_enter(grp);
+    NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
+                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                    timeoutInterval:12.0];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r1 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.upstreamChangelogJson = j;
+                });
+                NSDictionary *latest = [j[@"latest"] isKindOfClass:[NSDictionary class]] ? j[@"latest"] : nil;
+                if ([latest isKindOfClass:[NSDictionary class]]) {
+                    jsonVer = latest[@"version"];
+                    jsonNotes = latest[@"notes"];
+                }
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
+
+    dispatch_group_enter(grp);
+    NSMutableURLRequest *r2 = [self githubRequest:relUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r2 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]]) {
+                relVer = j[@"tag_name"];
+                NSString *body = j[@"body"];
+                if ([body isKindOfClass:[NSString class]] && body.length > 0) {
+                    relNotes = body;
+                }
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
+
+    dispatch_group_enter(grp);
+    NSMutableURLRequest *r3 = [self githubRequest:shaUrl method:@"GET" pat:pat];
+    [r3 setValue:@"application/vnd.github.sha" forHTTPHeaderField:@"Accept"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r3 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (s.length >= 7 && s.length <= 64) {
+                upMainSha = s;
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
+
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        NSString *ver = jsonVer.length > 0 ? jsonVer : (relVer ?: @"");
+        NSString *notes = jsonNotes.length > 0 ? jsonNotes : (relNotes ?: @"");
+        if (jsonNotes.length > 0 && relNotes.length > 0 && relVer.length > 0 &&
+            ![relVer isEqualToString:jsonVer]) {
+            notes = [NSString stringWithFormat:@"%@\n[Release %@] %@", jsonNotes, relVer, relNotes];
+        }
+        self.upstreamLatestVersion = ver;
+        self.upstreamLatestNotes = notes;
+        if (upMainSha.length >= 7) self.upstreamMainSha = upMainSha;
+        done(ver, notes);
+    });
+}
+
+- (void)checkGitHubActionsUpdateNotify:(BOOL)shouldNotify {
+    NSString *repo = [self ghUserRepo];
+    NSString *pat  = loadGitHubPAT();
+    NSString *wf   = [self ghWorkflowFile];
+
+    if (repo.length == 0 || pat.length == 0) {
+        [self.spinner stopAnimation:nil];
+        self.manifest = nil;
+        self.updateTitle.stringValue = @"请先配置个人 GitHub 仓库与 PAT";
+        self.updateSize.stringValue = @"点击右下角「配置…」填入你的 fork 与 Fine-Grained PAT";
+        self.notesLabel.stringValue = @"你的个人仓库会通过 GitHub Actions 自动从小米 CDN 拉取固件并构建专属镜像，不经过任何公开 Release 分发。";
+        self.updateButton.title = @"立即更新";
+        self.updateButton.enabled = NO;
+        self.cloudBuildButton.enabled = NO;
+        return;
+    }
+
+    self.cloudBuildButton.enabled = YES;
+    BOOL patExpired = NO;
+    NSString *expWarn = patExpiryWarningString(&patExpired);
+    if (expWarn.length > 0) {
+        self.progressLabel.textColor = patExpired ? [NSColor systemRedColor] : [NSColor systemOrangeColor];
+        self.progressLabel.stringValue = expWarn;
+        if (shouldNotify) {
+            [self postNotification:@"GitHub PAT 过期提醒" body:expWarn];
+        }
+    } else {
+        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"正在查询 %@ 的云构建与上游更新日志…", repo];
+    }
+
+    [self fetchUpstreamChangelogWithPAT:pat completion:^(NSString *upVer, NSString *upNotes) {
+        NSString *runsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/workflows/%@/runs?per_page=15", repo, wf];
+        NSMutableURLRequest *req = [self githubRequest:runsUrl method:@"GET" pat:pat];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self isGitHubChannelSelected]) return;
+                if (err || !data || hr.statusCode != 200) {
+                    [self.spinner stopAnimation:nil];
+                    self.manifest = nil;
+                    self.updateTitle.stringValue = (hr.statusCode == 401)
+                        ? @"GitHub PAT 无效或已过期"
+                        : @"查询个人仓库 Actions 失败";
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · HTTP %ld", repo, (long)hr.statusCode];
+                    self.notesLabel.stringValue = (hr.statusCode == 401)
+                        ? @"当前 GitHub PAT 已被撤销或已过有效期，请点击右下角「配置…」→「?」重新生成并替换。"
+                        : (err ? err.localizedDescription : @"请检查仓库名、工作流文件名及 PAT 的 Actions: Read 权限。");
+                    self.updateButton.enabled = NO;
+                    self.progressLabel.textColor = [NSColor systemRedColor];
+                    self.progressLabel.stringValue = (hr.statusCode == 401)
+                        ? @"PAT 认证失败 (HTTP 401)，请续期替换"
+                        : @"无法读取 GitHub Actions 记录";
+                    return;
+                }
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
+                NSDictionary *latestRun = runs.count > 0 ? runs.firstObject : nil;
+                NSString *latestRunId = latestRun ? [NSString stringWithFormat:@"%@", latestRun[@"id"]] : @"";
+                self.lastSeenLatestRunId = latestRunId;
+
+                // Right after clicking "云端构建", GitHub may take 3-10s before the new Run appears in /runs.
+                // Do not snap back to the previous failed Run during this grace window.
+                NSTimeInterval sinceDispatch = [NSDate timeIntervalSinceReferenceDate] - self.dispatchedAtTime;
+                if (self.dispatchedAtTime > 0 && sinceDispatch < 25.0 &&
+                    self.dispatchedPrevRunId.length > 0 && [latestRunId isEqualToString:self.dispatchedPrevRunId]) {
+                    [self.spinner stopAnimation:nil];
+                    self.updateTitle.stringValue = @"正在启动新的云端构建…";
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · %@", repo, wf];
+                    self.notesLabel.stringValue = @"已向 GitHub Actions 发送构建请求，正在等待新任务创建（约 3~10 秒）…";
+                    self.updateButton.title = @"启动中…";
+                    self.updateButton.enabled = NO;
+                    self.progressBar.hidden = NO;
+                    self.progressBar.indeterminate = YES;
+                    [self.progressBar startAnimation:nil];
+                    self.progressLabel.textColor = [NSColor systemOrangeColor];
+                    self.progressLabel.stringValue = @"正在等待 GitHub 创建新的构建任务…";
+                    [self updateMenuBarSymbol:@"clock" text:@" 启动" detail:@"正在等待 GitHub 创建新构建…"];
+                    [self startCloudBuildPolling];
+                    return;
+                }
+                if (latestRunId.length > 0 && ![latestRunId isEqualToString:self.dispatchedPrevRunId]) {
+                    self.dispatchedAtTime = 0;
+                    self.dispatchedPrevRunId = nil;
+                }
+                NSDictionary *activeRun = nil;
+                NSDictionary *successRun = nil;
+                NSMutableArray<NSDictionary *> *okRuns = [NSMutableArray array];
+                for (NSDictionary *r in runs) {
+                    NSString *st = r[@"status"] ?: @"";
+                    NSString *conc = [r[@"conclusion"] isKindOfClass:[NSString class]] ? r[@"conclusion"] : @"";
+                    if (!activeRun && ([st isEqualToString:@"queued"] || [st isEqualToString:@"in_progress"] || [st isEqualToString:@"waiting"])) {
+                        activeRun = r;
+                    }
+                    if ([st isEqualToString:@"completed"] && [conc isEqualToString:@"success"]) {
+                        if (!successRun) successRun = r;
+                        [okRuns addObject:r];
+                    }
+                }
+                self.ghSuccessfulRuns = okRuns;
+                self.historyButton.enabled = ([self isGitHubChannelSelected] && okRuns.count > 0);
+
+                // Detect if the newest run failed/cancelled/timed out so the user ALWAYS sees the error!
+                BOOL latestFailed = NO;
+                if (latestRun && !activeRun) {
+                    NSString *lst = latestRun[@"status"] ?: @"";
+                    NSString *lconc = [latestRun[@"conclusion"] isKindOfClass:[NSString class]] ? latestRun[@"conclusion"] : @"";
+                    if ([lst isEqualToString:@"completed"] && lconc.length > 0 && ![lconc isEqualToString:@"success"]) {
+                        latestFailed = YES;
+                    }
+                }
+
+                if (activeRun && !successRun) {
+                    [self.spinner stopAnimation:nil];
+                    self.manifest = nil;
+                    self.lastFailedRunUrl = nil;
+                    self.lastActiveRunId = [NSString stringWithFormat:@"%@", activeRun[@"id"]];
+                    NSString *ast = activeRun[@"status"] ?: @"queued";
+                    BOOL isQueued = [ast isEqualToString:@"queued"] || [ast isEqualToString:@"waiting"];
+                    self.updateTitle.stringValue = isQueued ? @"GitHub 编译机排队等待中…" : @"云端正在构建中…";
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · Run #%@", repo, activeRun[@"run_number"]];
+                    [self setNotesMarkdown:(isQueued
+                        ? @"当前 GitHub Actions 编译机资源紧张，正在排队等待可用 Runner（通常 1~5 分钟）。可关闭窗口或退出，稍后随时查看进度。"
+                        : (upNotes.length ? upNotes : @"GitHub Actions 正在为你构建专属镜像，关闭窗口或退出后可随时重新打开查看进度。"))];
+                    self.checkButton.enabled = NO;
+                    self.cloudBuildButton.enabled = NO;
+                    self.updateButton.title = isQueued ? @"排队中…" : @"构建中…";
+                    self.updateButton.enabled = NO;
+                    self.progressBar.hidden = NO;
+                    self.progressBar.indeterminate = YES;
+                    [self.progressBar startAnimation:nil];
+                    self.progressLabel.textColor = [NSColor systemOrangeColor];
+                    self.progressLabel.stringValue = isQueued
+                        ? [NSString stringWithFormat:@"Run #%@ 排队等待 GitHub 编译机分配中（每 15 秒自动刷新）…", activeRun[@"run_number"]]
+                        : [NSString stringWithFormat:@"Run #%@ 构建中（每 15 秒自动刷新）…", activeRun[@"run_number"]];
+                    [self updateMenuBarSymbol:(isQueued ? @"clock" : @"hammer")
+                                         text:(isQueued ? @" 排队" : @"")
+                                       detail:[NSString stringWithFormat:@"Run #%@: %@", activeRun[@"run_number"], isQueued ? @"排队等待编译机" : @"构建中"]];
+                    [self fetchCloudBuildJobProgressForRun:activeRun repo:repo pat:pat];
+                    [self startCloudBuildPolling];
+                    return;
+                }
+
+                if (latestFailed && !successRun) {
+                    [self.spinner stopAnimation:nil];
+                    [self stopCloudBuildPolling];
+                    self.manifest = nil;
+                    self.lastFailedRunUrl = latestRun[@"html_url"];
+                    NSString *lconc = latestRun[@"conclusion"] ?: @"failure";
+                    self.updateTitle.stringValue = [NSString stringWithFormat:@"云端构建失败 (Run #%@)", latestRun[@"run_number"]];
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · 结果：%@", repo, lconc];
+                    self.notesLabel.stringValue = @"正在读取失败步骤详情…（可点击「查看日志」打开 GitHub Actions，或修复后点「云端构建」重试）";
+                    self.updateButton.title = @"查看日志";
+                    self.updateButton.enabled = (self.lastFailedRunUrl.length > 0);
+                    self.progressBar.hidden = YES;
+                    self.progressLabel.textColor = [NSColor systemRedColor];
+                    self.progressLabel.stringValue = [NSString stringWithFormat:@"Run #%@ 构建失败（%@）", latestRun[@"run_number"], lconc];
+                    [self updateMenuBarSymbol:@"exclamationmark.triangle"
+                                         text:@""
+                                       detail:[NSString stringWithFormat:@"Run #%@ 构建失败 (%@)", latestRun[@"run_number"], lconc]];
+                    if (self.lastActiveRunId.length > 0) {
+                        self.lastActiveRunId = nil;
+                        [self postNotification:@"UniXNU 云端构建失败"
+                                          body:[NSString stringWithFormat:@"Run #%@ 失败 (%@)，请打开更新器查看失败步骤。", latestRun[@"run_number"], lconc]];
+                    }
+                    [self fetchFailedRunDetailsForRun:latestRun repo:repo pat:pat];
+                    return;
+                }
+
+                if (!successRun) {
+                    [self.spinner stopAnimation:nil];
+                    [self updateMenuBarBadge:@"" detail:@"状态：暂无可用云构建产物"];
+                    self.manifest = nil;
+                    self.lastFailedRunUrl = nil;
+                    self.updateTitle.stringValue = upVer.length ? [NSString stringWithFormat:@"上游已有新版本 %@", upVer] : @"尚未找到云构建产物";
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · %@", repo, wf];
+                    [self setNotesMarkdown:(upNotes.length ? upNotes : @"点击右上角「云端构建」一键同步上游并在你自己的仓库触发构建。")];
+                    self.updateButton.title = @"立即更新";
+                    self.updateButton.enabled = NO;
+                    self.progressBar.hidden = YES;
+                    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+                    self.progressLabel.stringValue = @"提示：点击「云端构建」可在你的仓库自动拉固件并编译";
+                    return;
+                }
+
+                self.lastFailedRunUrl = nil;
+                if (activeRun) {
+                    self.lastActiveRunId = [NSString stringWithFormat:@"%@", activeRun[@"id"]];
+                    [self fetchCloudBuildJobProgressForRun:activeRun repo:repo pat:pat];
+                    [self startCloudBuildPolling];
+                } else {
+                    if (self.lastActiveRunId.length > 0) {
+                        self.lastActiveRunId = nil;
+                        if (latestFailed) {
+                            [self postNotification:@"UniXNU 最新云构建失败"
+                                              body:[NSString stringWithFormat:@"Run #%@ 失败，仍可安装上一次成功产物。", latestRun[@"run_number"]]];
+                        } else {
+                            [self postNotification:@"UniXNU 云端构建完成" body:@"你的个人仓库已完成构建，打开更新器即可一键安装。"];
+                        }
+                    }
+                    [self stopCloudBuildPolling];
+                    [self updateMenuBarSymbol:(latestFailed ? @"exclamationmark.triangle" : @"gear.badge")
+                                         text:@""
+                                       detail:(latestFailed ? @"最新构建失败（有旧版可装）" : @"状态：发现可用更新")];
+                }
+
+                [self fetchArtifactsForRun:successRun repo:repo pat:pat upVer:upVer upNotes:upNotes activeRun:activeRun notify:shouldNotify];
+            });
+        }] resume];
+    }];
+}
+
+- (void)fetchFailedRunDetailsForRun:(NSDictionary *)run repo:(NSString *)repo pat:(NSString *)pat {
+    NSNumber *runId = run[@"id"];
+    if (!runId) return;
+    NSString *jobsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/runs/%@/jobs", repo, runId];
+    NSMutableURLRequest *req = [self githubRequest:jobsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *jobs = [j isKindOfClass:[NSDictionary class]] ? j[@"jobs"] : nil;
+        NSMutableArray<NSString *> *failedItems = [NSMutableArray array];
+        BOOL runnerUnavailable = NO;
+        for (NSDictionary *job in jobs) {
+            NSString *jc = [job[@"conclusion"] isKindOfClass:[NSString class]] ? job[@"conclusion"] : @"";
+            if ([jc isEqualToString:@"failure"] || [jc isEqualToString:@"timed_out"] || [jc isEqualToString:@"cancelled"]) {
+                NSArray *steps = [job[@"steps"] isKindOfClass:[NSArray class]] ? job[@"steps"] : @[];
+                id startedAt = job[@"started_at"];
+                BOOL neverAcquiredRunner = (steps.count == 0) || (!startedAt || startedAt == [NSNull null]);
+                if (neverAcquiredRunner) {
+                    runnerUnavailable = YES;
+                    [failedItems addObject:[NSString stringWithFormat:@"• [%@] GitHub 当前没有空闲编译机，排队等待 Runner 超时或被取消（%@）", job[@"name"], jc]];
+                    continue;
+                }
+                NSString *badStep = nil;
+                for (NSDictionary *st in steps) {
+                    NSString *sc = [st[@"conclusion"] isKindOfClass:[NSString class]] ? st[@"conclusion"] : @"";
+                    if ([sc isEqualToString:@"failure"] || [sc isEqualToString:@"timed_out"]) {
+                        badStep = st[@"name"];
+                        break;
+                    }
+                }
+                if (badStep.length > 0) {
+                    [failedItems addObject:[NSString stringWithFormat:@"• [%@] 失败步骤：%@", job[@"name"], badStep]];
+                } else {
+                    [failedItems addObject:[NSString stringWithFormat:@"• [%@] 结果：%@", job[@"name"], jc]];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self isGitHubChannelSelected]) return;
+            if (runnerUnavailable) {
+                self.updateTitle.stringValue = [NSString stringWithFormat:@"GitHub 没有空闲编译机 (Run #%@)", run[@"run_number"]];
+                self.notesLabel.stringValue = [failedItems componentsJoinedByString:@"\n"];
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = @"GitHub 当前没有空闲编译机，排队等待超时/失败，请稍后点「云端构建」重试";
+            } else if (failedItems.count > 0) {
+                self.notesLabel.stringValue = [failedItems componentsJoinedByString:@"\n"];
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"Run #%@ 失败：%@", run[@"run_number"], failedItems.firstObject];
+            }
+        });
+    }] resume];
+}
+
+- (void)fetchCloudBuildJobProgressForRun:(NSDictionary *)run repo:(NSString *)repo pat:(NSString *)pat {
+    NSNumber *runId = run[@"id"];
+    if (!runId) return;
+    NSString *jobsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/runs/%@/jobs", repo, runId];
+    NSMutableURLRequest *req = [self githubRequest:jobsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *jobs = [j isKindOfClass:[NSDictionary class]] ? j[@"jobs"] : nil;
+        if (jobs.count == 0) return;
+
+        NSInteger totalSteps = 0, doneSteps = 0;
+        NSString *curJob = nil, *curStep = nil;
+        NSString *queuedJob = nil;
+        for (NSDictionary *job in jobs) {
+            NSString *jst = job[@"status"] ?: @"";
+            if ([jst isEqualToString:@"queued"] || [jst isEqualToString:@"waiting"]) {
+                if (!queuedJob) queuedJob = job[@"name"];
+            }
+            NSArray *steps = [job[@"steps"] isKindOfClass:[NSArray class]] ? job[@"steps"] : nil;
+            if (steps.count == 0) {
+                totalSteps += 1;
+                if ([jst isEqualToString:@"completed"]) doneSteps += 1;
+                else if (!curJob) curJob = job[@"name"];
+                continue;
+            }
+            for (NSDictionary *st in steps) {
+                totalSteps += 1;
+                NSString *s = st[@"status"] ?: @"";
+                if ([s isEqualToString:@"completed"]) {
+                    doneSteps += 1;
+                } else if ([s isEqualToString:@"in_progress"] && !curStep) {
+                    curJob = job[@"name"];
+                    curStep = st[@"name"];
+                }
+            }
+        }
+        double pct = totalSteps > 0 ? ((double)doneSteps * 100.0 / (double)totalSteps) : 0.0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.busy || ![self isGitHubChannelSelected]) return; // Don't overwrite active download/flash or LAN channel
+            self.progressBar.hidden = NO;
+            if (queuedJob.length > 0 && curStep.length == 0) {
+                self.progressBar.indeterminate = YES;
+                [self.progressBar startAnimation:nil];
+                self.progressLabel.textColor = [NSColor systemOrangeColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"GitHub 编译机不足，[%@] 正在排队等待 Runner 分配…", queuedJob];
+                [self updateMenuBarSymbol:@"clock" text:@" 排队" detail:[NSString stringWithFormat:@"排队等待编译机: %@", queuedJob]];
+                return;
+            }
+            if (totalSteps > 0 && doneSteps > 0) {
+                [self.progressBar stopAnimation:nil];
+                self.progressBar.indeterminate = NO;
+                self.progressBar.doubleValue = pct;
+            } else {
+                self.progressBar.indeterminate = YES;
+                [self.progressBar startAnimation:nil];
+            }
+            NSString *stepDesc = curStep.length ? curStep : (curJob.length ? curJob : @"等待 Runner 分配…");
+            if (stepDesc.length > 36) stepDesc = [[stepDesc substringToIndex:35] stringByAppendingString:@"…"];
+            self.progressLabel.textColor = [NSColor systemOrangeColor];
+            self.progressLabel.stringValue = [NSString stringWithFormat:@"构建中 (%ld/%ld · %.0f%%)：%@",
+                                              (long)doneSteps, (long)totalSteps, pct, stepDesc];
+            [self updateMenuBarSymbol:@"hammer"
+                                 text:[NSString stringWithFormat:@" %.0f%%", pct]
+                               detail:[NSString stringWithFormat:@"云构建 (%ld/%ld · %.0f%%): %@", (long)doneSteps, (long)totalSteps, pct, stepDesc]];
+        });
+    }] resume];
+}
+
+- (void)fetchArtifactsForRun:(NSDictionary *)run
+                        repo:(NSString *)repo
+                         pat:(NSString *)pat
+                       upVer:(NSString *)upVer
+                     upNotes:(NSString *)upNotes
+                   activeRun:(NSDictionary *)activeRun
+                      notify:(BOOL)shouldNotify {
+    NSNumber *runId = run[@"id"];
+    NSString *artUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
+    NSMutableURLRequest *req = [self githubRequest:artUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self isGitHubChannelSelected]) return;
+            [self.spinner stopAnimation:nil];
+            if (err || !data) {
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = @"读取 Actions Artifact 列表失败";
+                return;
+            }
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *arts = [j isKindOfClass:[NSDictionary class]] ? j[@"artifacts"] : nil;
+            NSDictionary *imageArt = nil;
+            NSDictionary *manifestArt = nil;
+            for (NSDictionary *a in arts) {
+                if ([a[@"expired"] boolValue]) continue;
+                NSString *name = [a[@"name"] lowercaseString] ?: @"";
+                if ([name containsString:@"ota-manifest"]) {
+                    manifestArt = a;
+                } else if ([name containsString:@"ota-image"] || [name hasPrefix:@"images-"] || [name isEqualToString:@"artifacts"]) {
+                    if (!imageArt) imageArt = a;
+                }
+            }
+            if (!imageArt) {
+                self.manifest = nil;
+                self.updateTitle.stringValue = upVer.length ? [NSString stringWithFormat:@"上游 %@（本地产物已过期）", upVer] : @"构建产物已过期或缺失";
+                self.updateSize.stringValue = [NSString stringWithFormat:@"Run #%@ · 可点「云端构建」重新生成", run[@"run_number"]];
+                [self setNotesMarkdown:(upNotes.length ? upNotes : @"点击「云端构建」重新触发你的仓库构建新镜像。")];
+                self.updateButton.enabled = NO;
+                return;
+            }
+
+            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
+            NSString *ver = upVer.length ? [NSString stringWithFormat:@"%@ (Run #%@ · %@)", upVer, run[@"run_number"], sha7]
+                                         : [NSString stringWithFormat:@"Actions #%@ (%@)", run[@"run_number"], sha7];
+            NSString *notes = upNotes.length ? upNotes : (run[@"display_title"] ?: @"来自你个人 GitHub Actions 仓库的最新构建产物。");
+            NSMutableDictionary *synthesized = [@{
+                @"version": ver,
+                @"size_bytes": imageArt[@"size_in_bytes"] ?: @0,
+                @"sha256": @"",
+                @"url": imageArt[@"archive_download_url"] ?: @"",
+                @"filename": @"vendor_boot_ota.img",
+                @"partition": @"vendor_boot",
+                @"notes": notes,
+                @"is_zip": @YES,
+                @"requires_auth": @YES,
+                @"artifact_id": imageArt[@"id"] ?: @0,
+                @"run_id": runId ?: @0,
+                @"head_sha": run[@"head_sha"] ?: @"",
+            } mutableCopy];
+
+            if (manifestArt) {
+                // Download tiny 1 KB ota-manifest.zip to populate exact sha256/version/notes
+                [self fetchTinyOtaManifestArtifact:manifestArt pat:pat baseManifest:synthesized activeRun:activeRun notify:shouldNotify];
+            } else {
+                [self applyManifest:synthesized notify:shouldNotify];
+                if (activeRun) {
+                    self.progressLabel.textColor = [NSColor systemOrangeColor];
+                    self.progressLabel.stringValue = [NSString stringWithFormat:@"新一轮构建 Run #%@ 正在进行中（可先安装当前产物）", activeRun[@"run_number"]];
+                }
+            }
+        });
+    }] resume];
+}
+
+- (void)fetchTinyOtaManifestArtifact:(NSDictionary *)manifestArt
+                                 pat:(NSString *)pat
+                        baseManifest:(NSMutableDictionary *)base
+                           activeRun:(NSDictionary *)activeRun
+                              notify:(BOOL)shouldNotify {
+    NSString *urlStr = manifestArt[@"archive_download_url"];
+    if (!urlStr.length) {
+        [self applyManifest:base notify:shouldNotify];
+        return;
+    }
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 15.0;
+    NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    NSMutableURLRequest *req = [self githubRequest:urlStr method:@"GET" pat:pat];
+    [[s dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSMutableDictionary *merged = [base mutableCopy];
+        if (!err && data.length > 0) {
+            NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"unixnu-ota-manifest-tmp"];
+            NSString *zipPath = [tmpDir stringByAppendingPathComponent:@"m.zip"];
+            NSString *unDir = [tmpDir stringByAppendingPathComponent:@"u"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+            [data writeToFile:zipPath atomically:YES];
+            if (runUnzip(zipPath, unDir)) {
+                NSString *mf = findFileRecursive(unDir, ^BOOL(NSString *name) {
+                    return [name isEqualToString:@"ota-manifest.json"];
+                });
+                if (mf) {
+                    NSData *md = [NSData dataWithContentsOfFile:mf];
+                    NSDictionary *mj = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+                    if ([mj isKindOfClass:[NSDictionary class]]) {
+                        for (NSString *k in @[@"version", @"sha256", @"notes", @"filename", @"partition", @"size_bytes"]) {
+                            if (mj[k]) merged[k] = mj[k];
+                        }
+                    }
+                }
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyManifest:merged notify:shouldNotify];
+            if (activeRun) {
+                self.progressLabel.textColor = [NSColor systemOrangeColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"☁️ 新一轮构建 Run #%@ 正在进行中（可先安装当前产物）", activeRun[@"run_number"]];
+            }
+        });
+    }] resume];
+}
+
+// ── One-Click Cloud Sync + Trigger GitHub Actions Build ─────────────────────
+
+- (IBAction)triggerCloudBuild:(id)sender {
+    if (self.busy) return;
+    NSString *repo = [self ghUserRepo];
+    NSString *up   = [self ghUpstreamRepo];
+    NSString *wf   = [self ghWorkflowFile];
+    NSString *pat  = loadGitHubPAT();
+    if (repo.length == 0 || pat.length == 0) {
+        [self openGitHubConfig:nil];
+        return;
+    }
+
+    self.cloudBuildButton.enabled = NO;
+    [self.spinner startAnimation:nil];
+    self.progressLabel.textColor = [NSColor systemOrangeColor];
+    self.progressLabel.stringValue = @"正在同步上游并触发个人仓库云构建…";
+
+    void (^dispatchBuild)(void) = ^{
+        NSString *dispUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/workflows/%@/dispatches", repo, wf];
+        NSMutableURLRequest *req = [self githubRequest:dispUrl method:@"POST" pat:pat];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+
+        NSDictionary *inputs = @{};
+        if ([wf isEqualToString:@"build-kernel-min.yml"]) {
+            inputs = @{
+                @"defconfig": @"uke-macos_defconfig",
+                @"core_repository": @"TongHuaQWQ/UniXNU",
+                @"core_ref": @"macos",
+                @"skip_prelink": @"false",
+            };
+        } else if ([wf isEqualToString:@"package.yml"]) {
+            inputs = @{ @"os": @"macos-27.3-uke" };
+        }
+        NSDictionary *body = @{ @"ref": @"main", @"inputs": inputs };
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.spinner stopAnimation:nil];
+                self.cloudBuildButton.enabled = YES;
+                if (!err && (hr.statusCode == 204 || hr.statusCode == 200)) {
+                    self.lastFailedRunUrl = nil;
+                    self.manifest = nil;
+                    self.dispatchedAtTime = [NSDate timeIntervalSinceReferenceDate];
+                    self.dispatchedPrevRunId = self.lastSeenLatestRunId ?: @"";
+                    self.checkButton.enabled = NO;
+                    self.cloudBuildButton.enabled = NO;
+                    self.updateTitle.stringValue = @"正在启动新的云端构建…";
+                    self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · %@", repo, wf];
+                    [self setNotesMarkdown:@"已成功触发个人仓库 GitHub Actions 构建，正在后台静默跟踪进度（构建期间无需重复检查更新）…"];
+                    self.updateButton.title = @"启动中…";
+                    self.updateButton.enabled = NO;
+                    self.progressBar.hidden = NO;
+                    self.progressBar.indeterminate = YES;
+                    [self.progressBar startAnimation:nil];
+                    self.progressLabel.textColor = [NSColor systemOrangeColor];
+                    self.progressLabel.stringValue = @"已触发云端构建，正在等待 GitHub 创建新任务…";
+                    [self updateMenuBarSymbol:@"clock" text:@" 启动" detail:@"已触发云构建，等待创建任务…"];
+                    [self postNotification:@"UniXNU 云构建已启动"
+                                      body:[NSString stringWithFormat:@"已在 %@ 触发 %@", repo, wf]];
+                    [self startCloudBuildPolling];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (!self.busy && [self isGitHubChannelSelected]) {
+                            [self pollCloudBuild];
+                        }
+                    });
+                } else {
+                    self.checkButton.enabled = YES;
+                    self.cloudBuildButton.enabled = YES;
+                    self.progressLabel.textColor = [NSColor systemRedColor];
+                    self.progressLabel.stringValue = (hr.statusCode == 403)
+                        ? @"触发失败 (HTTP 403)：请给 PAT 勾选 Actions: Read and write 权限"
+                        : [NSString stringWithFormat:@"触发云构建失败 (HTTP %ld)", (long)hr.statusCode];
+                }
+            });
+        }] resume];
+    };
+
+    if (![repo.lowercaseString isEqualToString:up.lowercaseString]) {
+        // Best-effort fork sync before dispatching workflow
+        NSString *syncUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/merge-upstream", repo];
+        NSMutableURLRequest *sreq = [self githubRequest:syncUrl method:@"POST" pat:pat];
+        [sreq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        sreq.HTTPBody = [@"{\"branch\":\"main\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            dispatchBuild();
+        }] resume];
+    } else {
+        dispatchBuild();
+    }
+}
+
+- (void)startCloudBuildPolling {
+    if (self.cloudBuildPollTimer) return;
+    self.cloudBuildPollTimer = [NSTimer scheduledTimerWithTimeInterval:15.0
+                                                                target:self
+                                                              selector:@selector(pollCloudBuild)
+                                                              userInfo:nil
+                                                               repeats:YES];
+}
+
+- (void)stopCloudBuildPolling {
+    [self.cloudBuildPollTimer invalidate];
+    self.cloudBuildPollTimer = nil;
+    if (!self.busy && !self.readyToReboot) {
+        self.checkButton.enabled = YES;
+        self.cloudBuildButton.enabled = YES;
+    }
+}
+
+- (void)pollCloudBuild {
+    if (self.busy || ![self isGitHubChannelSelected]) return;
+    NSString *repo = [self ghUserRepo];
+    NSString *pat  = loadGitHubPAT();
+    NSString *wf   = [self ghWorkflowFile];
+    if (!repo.length || !pat.length) return;
+    NSString *runsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/workflows/%@/runs?per_page=5", repo, wf];
+    NSMutableURLRequest *req = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
+        NSDictionary *latestRun = runs.count > 0 ? runs.firstObject : nil;
+        NSString *latestId = latestRun ? [NSString stringWithFormat:@"%@", latestRun[@"id"]] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.busy || ![self isGitHubChannelSelected]) return;
+            NSTimeInterval sinceDispatch = [NSDate timeIntervalSinceReferenceDate] - self.dispatchedAtTime;
+            if (self.dispatchedAtTime > 0 && sinceDispatch < 25.0 &&
+                self.dispatchedPrevRunId.length > 0 && [latestId isEqualToString:self.dispatchedPrevRunId]) {
+                return; // Still waiting for GitHub to create the newly dispatched run
+            }
+            if (latestId.length > 0 && ![latestId isEqualToString:self.dispatchedPrevRunId]) {
+                self.dispatchedAtTime = 0;
+                self.dispatchedPrevRunId = nil;
+            }
+            NSString *st = latestRun[@"status"] ?: @"";
+            if ([st isEqualToString:@"queued"] || [st isEqualToString:@"in_progress"] || [st isEqualToString:@"waiting"]) {
+                self.lastActiveRunId = latestId;
+                self.lastSeenLatestRunId = latestId;
+                self.checkButton.enabled = NO;
+                self.cloudBuildButton.enabled = NO;
+                BOOL isQ = [st isEqualToString:@"queued"] || [st isEqualToString:@"waiting"];
+                self.updateTitle.stringValue = isQ ? @"GitHub 编译机排队等待中…" : @"云端正在构建中…";
+                self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · Run #%@", repo, latestRun[@"run_number"]];
+                self.updateButton.title = isQ ? @"排队中…" : @"构建中…";
+                self.updateButton.enabled = NO;
+                [self fetchCloudBuildJobProgressForRun:latestRun repo:repo pat:pat];
+            } else {
+                // Build finished (success or failure) -> stop quiet poll & refresh full manifest once!
+                [self stopCloudBuildPolling];
+                [self checkGitHubActionsUpdateNotify:YES];
+            }
+        });
+    }] resume];
+}
+
+// ── Common Manifest Application & Update Check ──────────────────────────────
+
+- (void)applyManifest:(NSDictionary *)json notify:(BOOL)shouldNotify {
+    self.manifest = json;
+    [self evaluateUserlandUpdatesFromManifest:json];
+    NSString *ver = json[@"version"] ?: @"OTA";
+    double mb = [json[@"size_bytes"] doubleValue] / 1048576.0;
+    NSString *sha = [json[@"sha256"] lowercaseString] ?: @"";
+    NSString *shortSha = sha.length >= 16 ? [sha substringToIndex:16] : sha;
+    NSString *lastSha = [[[NSUserDefaults standardUserDefaults] stringForKey:@"lastFlashedSha256"] lowercaseString] ?: @"";
+    NSString *lastRun = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastFlashedRunId"] ?: @"";
+    NSString *curRun  = json[@"run_id"] ? [NSString stringWithFormat:@"%@", json[@"run_id"]] : @"";
+
+    BOOL isRollback = self.forceRollbackSelection;
+    self.forceRollbackSelection = NO;
+    BOOL alreadyInstalled = !isRollback && (
+                            (sha.length == 64 && [sha isEqualToString:lastSha]) ||
+                            (curRun.length > 0 && ![curRun isEqualToString:@"0"] && [curRun isEqualToString:lastRun]));
+    if (alreadyInstalled) {
+        if (self.readyToReboot) {
+            self.updateTitle.stringValue = [NSString stringWithFormat:@"UniXNU %@ 已就绪", ver];
+            self.updateSize.stringValue = @"已写入备用槽位并切换启动槽，重启后生效";
+            [self setNotesMarkdown:(json[@"notes"] ?: @"更新已完成写入与核验，请立即重新启动以进入新版本。")];
+            self.progressBar.hidden = YES;
+            self.progressLabel.textColor = [NSColor systemGreenColor];
+            self.progressLabel.stringValue = @"已写入备用槽并核验通过，请点击「立即重新启动」";
+            self.updateButton.title = @"立即重新启动";
+            self.updateButton.enabled = YES;
+            return;
+        }
+        NSString *runSha = [json[@"head_sha"] lowercaseString] ?: @"";
+        NSString *upSha  = [self.upstreamMainSha lowercaseString] ?: @"";
+        BOOL upstreamAhead = ([self isGitHubChannelSelected] &&
+                              upSha.length >= 7 && runSha.length >= 7 &&
+                              ![upSha isEqualToString:runSha]);
+        if (upstreamAhead) {
+            NSString *up7 = [upSha substringToIndex:7];
+            NSString *run7 = [runSha substringToIndex:7];
+            NSString *upVer = self.upstreamLatestVersion.length ? self.upstreamLatestVersion : up7;
+            self.updateTitle.stringValue = [NSString stringWithFormat:@"发现上游新版本 %@", upVer];
+            self.updateSize.stringValue = [NSString stringWithFormat:@"上游最新 %@ · 当前已装 %@", up7, run7];
+            [self setNotesMarkdown:(self.upstreamLatestNotes.length ? self.upstreamLatestNotes : @"上游仓库已有新的代码提交，点击「云端构建」自动同步并编译最新镜像。")];
+            self.progressBar.hidden = YES;
+            self.progressLabel.textColor = [NSColor systemBlueColor];
+            self.progressLabel.stringValue = @"上游有新提交，请点击「云端构建」自动同步并编译最新镜像";
+            self.updateButton.title = @"需先构建";
+            self.updateButton.enabled = NO;
+            self.cloudBuildButton.enabled = YES;
+            [self updateMenuBarSymbol:@"arrow.triangle.2.circlepath" text:@" 有更新" detail:[NSString stringWithFormat:@"发现上游新提交 (%@)，可点云端构建", up7]];
+            if (shouldNotify) {
+                [self postNotification:@"UniXNU 上游有新版本"
+                                  body:[NSString stringWithFormat:@"发现上游提交 %@，打开更新器点「云端构建」即可同步编译。", up7]];
+            }
+            return;
+        }
+        self.updateTitle.stringValue = @"你的 UniXNU 已是最新";
+        self.updateSize.stringValue = shortSha.length
+            ? [NSString stringWithFormat:@"当前版本 %@ · SHA-256 %@…", ver, shortSha]
+            : [NSString stringWithFormat:@"当前版本 %@", ver];
+        self.notesLabel.stringValue = @"已安装最新可用启动镜像，无需重复更新。";
+        self.progressBar.hidden = YES;
+        self.progressLabel.textColor = [NSColor systemGreenColor];
+        self.progressLabel.stringValue = @"✓ 已是最新版本";
+        self.updateButton.title = @"已是最新";
+        self.updateButton.enabled = NO;
+        return;
+    }
+
+    self.updateTitle.stringValue = [NSString stringWithFormat:@"UniXNU %@", ver];
+    self.updateSize.stringValue = shortSha.length
+        ? [NSString stringWithFormat:@"%.1f MB · SHA-256 %@…", mb, shortSha]
+        : [NSString stringWithFormat:@"%.1f MB · GitHub Actions Artifact", mb];
+    [self setNotesMarkdown:(json[@"notes"] ?: @"包含内核、图形与视频编解码优化。")];
+    self.progressBar.hidden = YES;
+    if (self.rollbackBanner.length > 0) {
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = self.rollbackBanner;
+    } else {
+        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+        self.progressLabel.stringValue = @"就绪 · 点击「立即更新」验证密码并下载校验";
+    }
+    self.updateButton.title = isRollback ? @"立即回退" : @"立即更新";
+    self.updateButton.enabled = YES;
+
+    if (shouldNotify) {
+        [self postNotification:@"UniXNU 软件更新"
+                          body:[NSString stringWithFormat:@"发现可用更新 %@（%.1f MB）", ver, mb]];
+    }
+}
+
+- (IBAction)checkForUpdate:(id)sender {
+    if (self.busy || self.readyToReboot) return;
+    [self refreshSlotStatus];
+    [self.spinner startAnimation:nil];
+    BOOL isUserTriggered = (sender != nil);
+
+    if ([self isGitHubChannelSelected]) {
+        [self checkGitHubActionsUpdateNotify:!isUserTriggered];
+        return;
+    }
+
+    [self stopCloudBuildPolling];
+    [self.progressBar stopAnimation:nil];
+    self.progressBar.hidden = YES;
+    if ([self.manifestSource hasPrefix:@"http://"] || [self.manifestSource hasPrefix:@"https://"]) {
+        NSURL *url = [NSURL URLWithString:self.manifestSource];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:15.0];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *r, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([self isGitHubChannelSelected]) return;
+                [self.spinner stopAnimation:nil];
+                if (err || !data) {
+                    self.manifest = nil;
+                    self.updateTitle.stringValue = @"未连接到更新源";
+                    self.updateSize.stringValue = @"请检查 Wi-Fi 网络连接后重试";
+                    self.notesLabel.stringValue = err ? err.localizedDescription : @"无返回数据";
+                    self.updateButton.title = @"立即更新";
+                    self.updateButton.enabled = NO;
+                    self.progressLabel.textColor = [NSColor systemRedColor];
+                    self.progressLabel.stringValue = @"网络不可用，无法检查更新";
+                    return;
+                }
+                NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([json isKindOfClass:[NSDictionary class]]) {
+                    [self applyManifest:json notify:!isUserTriggered];
+                }
+            });
+        }] resume];
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self.spinner stopAnimation:nil];
+        });
+        NSData *data = [NSData dataWithContentsOfFile:self.manifestSource];
+        if (!data) {
+            self.manifest = nil;
+            self.updateTitle.stringValue = @"你的 UniXNU 已是最新";
+            self.updateSize.stringValue = @"Xiaomi Pad 7 (uke) · macOS 27.3";
+            self.notesLabel.stringValue = @"未发现本地推送的更新包（/Users/Shared/unixnu-ota/manifest.json）。";
+            self.updateButton.enabled = NO;
+            return;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            [self applyManifest:json notify:!isUserTriggered];
+        }
+    }
+}
+
+- (void)releaseAuthRef {
+    if (self.authRef) {
+        AuthorizationFree(self.authRef, kAuthorizationFlagDefaults);
+        self.authRef = NULL;
+    }
+}
+
+- (IBAction)startUpdate:(id)sender {
+    if (self.lastFailedRunUrl.length > 0 && !self.manifest) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:self.lastFailedRunUrl]];
+        return;
+    }
+    if (self.readyToReboot) {
+        NSTask *task = [[NSTask alloc] init];
+        task.launchPath = @"/usr/bin/osascript";
+        task.arguments = @[@"-e", @"tell application \"System Events\" to restart"];
+        @try { [task launch]; } @catch (NSException *e) {}
+        return;
+    }
+    if (self.busy || !self.manifest) return;
+    NSString *urlStr = self.manifest[@"url"];
+    if (!urlStr.length) return;
+
+    if (self.dryRunSwitch.state == NSControlStateValueOff && kernelSupportsOtaFlash()) {
+        BOOL ok = NO, tgtUnboot = NO;
+        NSString *act = @"a", *tgt = @"b";
+        otaSlotSummary(&ok, &act, &tgt, &tgtUnboot);
+        if (!act.length) act = @"a";
+        if (!tgt.length) tgt = @"b";
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = [NSString stringWithFormat:@"即将写入备用槽位 %@ 并切换启动槽", [tgt uppercaseString]];
+        alert.informativeText = [NSString stringWithFormat:
+            @"• 如果更新包有问题导致无法启动（可能会自动关机），手动开机重试 4 次后会自动回滚到当前健康槽位（boot_%@）。\n\n"
+            @"• 如需手动提前切回，可在 fastboot 下执行：\n"
+            @"  fastboot set_active %@ && fastboot reboot", act, act];
+        [alert addButtonWithTitle:@"继续更新"];
+        [alert addButtonWithTitle:@"取消"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) {
+            return;
+        }
+    }
+
+    [self releaseAuthRef];
+    self.updateButton.enabled = NO;
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = @"等待管理员密码授权…";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AuthorizationRef authRef = NULL;
+        OSStatus st = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &authRef);
+        if (st == errAuthorizationSuccess && authRef) {
+            AuthorizationItem right = { kAuthorizationRightExecute, 0, NULL, 0 };
+            AuthorizationRights rights = { 1, &right };
+            const char *prompt = "UniXNU 更新器需要管理员密码以验证并写入备用启动槽位。";
+            AuthorizationItem envItem = { kAuthorizationEnvironmentPrompt, strlen(prompt), (void *)prompt, 0 };
+            AuthorizationEnvironment env = { 1, &envItem };
+            AuthorizationFlags flags = kAuthorizationFlagDefaults |
+                                       kAuthorizationFlagInteractionAllowed |
+                                       kAuthorizationFlagExtendRights |
+                                       kAuthorizationFlagPreAuthorize;
+            st = AuthorizationCopyRights(authRef, &rights, &env, flags, NULL);
+            if (st != errAuthorizationSuccess) {
+                AuthorizationFree(authRef, kAuthorizationFlagDefaults);
+                authRef = NULL;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (st != errAuthorizationSuccess || !authRef) {
+                self.updateButton.enabled = YES;
+                self.progressLabel.textColor = [NSColor secondaryLabelColor];
+                self.progressLabel.stringValue = (st == errAuthorizationCanceled)
+                    ? @"已取消密码授权"
+                    : [NSString stringWithFormat:@"授权未通过 (err=%d)", (int)st];
+                return;
+            }
+            self.authRef = authRef;
+            [self beginDownload:urlStr];
+        });
+    });
+}
+
+- (void)beginDownload:(NSString *)urlStr {
+    // Keep any partial part_*.bin chunks matching the same URL so quitting & reopening resumes!
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *prevUrl = [ud stringForKey:@"activeDownloadUrl"] ?: @"";
+    if (![prevUrl isEqualToString:urlStr]) {
+        cleanupStagedImages();
+        [ud setObject:urlStr forKey:@"activeDownloadUrl"];
+        [ud synchronize];
+    }
+
+    self.busy = YES;
+    self.mtDownloadCancelled = NO;
+    self.updateButton.enabled = NO;
+    self.updateButton.title = @"连接中…";
+    self.checkButton.enabled = NO;
+    self.cloudBuildButton.enabled = NO;
+    self.progressBar.hidden = NO;
+    self.progressBar.indeterminate = NO;
+    self.progressBar.doubleValue = 0.0;
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    BOOL isAuth = [self.manifest[@"requires_auth"] boolValue];
+    self.progressLabel.stringValue = isAuth
+        ? @"正在解析个人 GitHub Actions Artifact 下载地址…"
+        : @"正在探测多线程下载支持…";
+    [self updateMenuBarSymbol:@"arrow.down.circle" text:@" 0%" detail:@"正在准备多线程下载…"];
+
+    // Step 1: Probe final URL (following 302 redirect off api.github.com without Authorization) & Range support
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *pat = isAuth ? loadGitHubPAT() : @"";
+        NSURLSessionConfiguration *pcfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        pcfg.timeoutIntervalForRequest = 20.0;
+        NSURLSession *probeSession = [NSURLSession sessionWithConfiguration:pcfg delegate:self delegateQueue:nil];
+
+        NSMutableURLRequest *probeReq = isAuth
+            ? [self githubRequest:urlStr method:@"GET" pat:pat]
+            : [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        [probeReq setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSURL *resolvedURL = [NSURL URLWithString:urlStr];
+        __block int64_t totalBytes = 0;
+        __block BOOL supportsRange = NO;
+        __block NSInteger statusCode = 0;
+
+        [[probeSession dataTaskWithRequest:probeReq completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+            statusCode = hr.statusCode;
+            if (!err && hr) {
+                if (hr.URL) resolvedURL = hr.URL;
+                NSString *cr = hr.allHeaderFields[@"Content-Range"] ?: hr.allHeaderFields[@"content-range"];
+                if (hr.statusCode == 206 && cr.length > 0) {
+                    NSRange slash = [cr rangeOfString:@"/"];
+                    if (slash.location != NSNotFound) {
+                        totalBytes = [[cr substringFromIndex:slash.location + 1] longLongValue];
+                        supportsRange = (totalBytes > 0);
+                    }
+                } else if (hr.statusCode == 200) {
+                    totalBytes = hr.expectedContentLength;
+                    NSString *ar = [hr.allHeaderFields[@"Accept-Ranges"] lowercaseString] ?: @"";
+                    supportsRange = [ar containsString:@"bytes"] && totalBytes > 0;
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+        [probeSession finishTasksAndInvalidate];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (supportsRange && totalBytes >= 4 * 1024 * 1024) {
+                [self startMultiThreadedDownloadWithURL:resolvedURL totalBytes:totalBytes];
+            } else {
+                [self startSingleStreamDownload:urlStr isAuth:isAuth];
+            }
+        });
+    });
+}
+
+- (void)startSingleStreamDownload:(NSString *)urlStr isAuth:(BOOL)isAuth {
+    self.dlStartTime = [NSDate timeIntervalSinceReferenceDate];
+    self.progressLabel.stringValue = isAuth
+        ? @"正在从个人 GitHub Actions 下载 Artifact…"
+        : @"正在从本地更新源下载…";
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 30.0;
+    cfg.timeoutIntervalForResource = 600.0;
+    self.session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+    NSMutableURLRequest *req = isAuth
+        ? [self githubRequest:urlStr method:@"GET" pat:loadGitHubPAT()]
+        : [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    self.downloadTask = [self.session downloadTaskWithRequest:req];
+    [self.downloadTask resume];
+}
+
+- (void)pollMultiThreadProgress {
+    int64_t done = atomic_load(&_mtBytesDone);
+    int64_t total = self.mtTotalBytes;
+    if (total <= 0) return;
+    double pct = MIN(100.0, (double)done * 100.0 / (double)total);
+    double elapsed = MAX(0.1, [NSDate timeIntervalSinceReferenceDate] - self.dlStartTime);
+    double mbps = ((double)done / 1048576.0) / elapsed;
+    self.progressBar.doubleValue = pct;
+    self.updateButton.title = [NSString stringWithFormat:@"%.0f%%", pct];
+    NSString *txt = [NSString stringWithFormat:@"多线程下载 (6 线程)… %.1f / %.1f MB · %.1f MB/s",
+                     done / 1048576.0, total / 1048576.0, mbps];
+    self.progressLabel.stringValue = txt;
+    [self updateMenuBarSymbol:@"arrow.down.circle" text:[NSString stringWithFormat:@" %.0f%%", pct] detail:txt];
+}
+
+- (void)startMultiThreadedDownloadWithURL:(NSURL *)resolvedURL totalBytes:(int64_t)totalBytes {
+    const int kThreads = 6;
+    NSString *stageDir = userStageDir();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    self.mtTotalBytes = totalBytes;
+    self.dlStartTime = [NSDate timeIntervalSinceReferenceDate];
+    atomic_store(&_mtBytesDone, 0);
+
+    self.mtProgressTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                            target:self
+                                                          selector:@selector(pollMultiThreadProgress)
+                                                          userInfo:nil
+                                                           repeats:YES];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int64_t sliceSize = (totalBytes + kThreads - 1) / kThreads;
+        dispatch_group_t grp = dispatch_group_create();
+        __block BOOL anyFailed = NO;
+        __block NSString *failReason = nil;
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 600.0;
+        cfg.HTTPMaximumConnectionsPerHost = kThreads + 2;
+        NSURLSession *mtSession = [NSURLSession sessionWithConfiguration:cfg];
+
+        for (int i = 0; i < kThreads; i++) {
+            int64_t start = (int64_t)i * sliceSize;
+            if (start >= totalBytes) break;
+            int64_t end = MIN(totalBytes - 1, start + sliceSize - 1);
+            int64_t expectedLen = end - start + 1;
+            NSString *partPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"part_%d.bin", i]];
+
+            // Resume support: skip already-completed chunk from a previous interrupted run
+            NSDictionary *attrs = [fm attributesOfItemAtPath:partPath error:nil];
+            if (attrs && [attrs[NSFileSize] longLongValue] == expectedLen) {
+                atomic_fetch_add(&_mtBytesDone, expectedLen);
+                continue;
+            }
+
+            dispatch_group_enter(grp);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                BOOL ok = NO;
+                for (int attempt = 0; attempt < 3 && !ok && !self.mtDownloadCancelled; attempt++) {
+                    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:resolvedURL];
+                    [req setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", start, end] forHTTPHeaderField:@"Range"];
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    __block NSData *chunkData = nil;
+                    __block NSError *chunkErr = nil;
+                    __block NSInteger code = 0;
+                    [[mtSession dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                        code = ((NSHTTPURLResponse *)r).statusCode;
+                        chunkData = d;
+                        chunkErr = e;
+                        dispatch_semaphore_signal(sem);
+                    }] resume];
+                    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+                    if (!chunkErr && (code == 206 || code == 200) && (int64_t)chunkData.length == expectedLen) {
+                        if ([chunkData writeToFile:partPath atomically:YES]) {
+                            atomic_fetch_add(&_mtBytesDone, expectedLen);
+                            ok = YES;
+                        }
+                    } else if (attempt == 2) {
+                        failReason = chunkErr ? chunkErr.localizedDescription
+                                              : [NSString stringWithFormat:@"分片 %d HTTP %ld", i, (long)code];
+                    }
+                }
+                if (!ok) anyFailed = YES;
+                dispatch_group_leave(grp);
+            });
+        }
+
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        [mtSession finishTasksAndInvalidate];
+
+        if (anyFailed || self.mtDownloadCancelled) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.mtProgressTimer invalidate];
+                self.mtProgressTimer = nil;
+                self.busy = NO;
+                self.checkButton.enabled = YES;
+                self.cloudBuildButton.enabled = YES;
+                self.updateButton.enabled = YES;
+                self.updateButton.title = @"继续下载";
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"多线程下载中断：%@（已保留分片可续传）", failReason ?: @"网络错误"];
+                [self updateMenuBarBadge:@"" detail:@"状态：下载中断（可续传）"];
+            });
+            return;
+        }
+
+        // Merge parts into target file
+        BOOL isZip = [self.manifest[@"is_zip"] boolValue];
+        NSString *fname = self.manifest[@"filename"] ?: @"vendor_boot_ota.img";
+        NSString *dest = [stageDir stringByAppendingPathComponent:(isZip ? @"artifact.zip" : fname)];
+        [fm removeItemAtPath:dest error:nil];
+        [fm createFileAtPath:dest contents:nil attributes:nil];
+        NSFileHandle *outFh = [NSFileHandle fileHandleForWritingAtPath:dest];
+        for (int i = 0; i < kThreads; i++) {
+            NSString *partPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"part_%d.bin", i]];
+            if (![fm fileExistsAtPath:partPath]) continue;
+            @autoreleasepool {
+                NSData *pd = [NSData dataWithContentsOfFile:partPath];
+                if (pd.length > 0) [outFh writeData:pd];
+            }
+            [fm removeItemAtPath:partPath error:nil];
+        }
+        [outFh closeFile];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"activeDownloadUrl"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.mtProgressTimer invalidate];
+            self.mtProgressTimer = nil;
+            self.progressBar.doubleValue = 100.0;
+            [self finishDownloadedFileAtPath:dest isZip:isZip];
+        });
+    });
+}
+
+// Strip Authorization header when GitHub redirects artifact download to Azure Blob Storage
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    NSMutableURLRequest *next = [request mutableCopy];
+    if (![request.URL.host isEqualToString:@"api.github.com"]) {
+        [next setValue:nil forHTTPHeaderField:@"Authorization"];
+    }
+    completionHandler(next);
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    if (totalBytesExpectedToWrite > 0) {
+        double pct = (double)totalBytesWritten * 100.0 / (double)totalBytesExpectedToWrite;
+        self.progressBar.doubleValue = pct;
+        self.updateButton.title = [NSString stringWithFormat:@"%.0f%%", pct];
+        NSString *txt = [NSString stringWithFormat:@"正在下载… %.1f / %.1f MB",
+                         totalBytesWritten / 1048576.0,
+                         totalBytesExpectedToWrite / 1048576.0];
+        self.progressLabel.stringValue = txt;
+        [self updateMenuBarSymbol:@"arrow.down.circle" text:[NSString stringWithFormat:@" %.0f%%", pct] detail:txt];
+    } else {
+        NSString *txt = [NSString stringWithFormat:@"正在下载… %.1f MB",
+                         totalBytesWritten / 1048576.0];
+        self.progressLabel.stringValue = txt;
+        [self updateMenuBarSymbol:@"arrow.down.circle" text:@"" detail:txt];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stageDir = userStageDir();
+    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL isZip = [self.manifest[@"is_zip"] boolValue];
+    NSString *fname = self.manifest[@"filename"] ?: @"vendor_boot_ota.img";
+    NSString *dest = [stageDir stringByAppendingPathComponent:(isZip ? @"artifact.zip" : fname)];
+    [fm removeItemAtPath:dest error:nil];
+    NSError *mvErr = nil;
+    if (![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:dest] error:&mvErr]) {
+        self.busy = NO;
+        self.checkButton.enabled = YES;
+        self.cloudBuildButton.enabled = YES;
+        self.updateButton.enabled = YES;
+        self.updateButton.title = @"重试";
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"保存失败：%@", mvErr.localizedDescription];
+        [self updateMenuBarBadge:@"" detail:@"状态：保存失败"];
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"activeDownloadUrl"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self finishDownloadedFileAtPath:dest isZip:isZip];
+}
+
+- (void)finishDownloadedFileAtPath:(NSString *)dest isZip:(BOOL)isZip {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stageDir = userStageDir();
+    self.progressLabel.stringValue = isZip ? @"正在解压 Artifact 并校验 SHA-256…" : @"正在校验 SHA-256…";
+    [self updateMenuBarSymbol:@"checkmark.shield" text:@"" detail:@"正在解压并校验 SHA-256…"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *imgPath = dest;
+        NSString *expected = [self.manifest[@"sha256"] lowercaseString];
+        NSString *errMsg = nil;
+
+        if (isZip) {
+            NSString *unDir = [stageDir stringByAppendingPathComponent:@"unzipped"];
+            if (!runUnzip(dest, unDir)) {
+                errMsg = @"解压 Actions Artifact (.zip) 失败";
+            } else {
+                NSString *mf = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"ota-manifest.json"];
+                });
+                if (mf) {
+                    NSData *md = [NSData dataWithContentsOfFile:mf];
+                    NSDictionary *mj = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+                    if ([mj isKindOfClass:[NSDictionary class]] && [mj[@"sha256"] isKindOfClass:[NSString class]]) {
+                        expected = [mj[@"sha256"] lowercaseString];
+                    }
+                }
+                NSString *foundImg = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n hasPrefix:@"vendor_boot"] && [n hasSuffix:@".img"];
+                });
+                if (!foundImg) {
+                    foundImg = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                        return [n isEqualToString:@"payload.img"] || [n hasSuffix:@".img"];
+                    });
+                }
+                if (!foundImg) {
+                    errMsg = @"Artifact 中未找到 vendor_boot*.img 镜像";
+                } else {
+                    NSString *finalImg = [stageDir stringByAppendingPathComponent:[foundImg lastPathComponent]];
+                    [fm removeItemAtPath:finalImg error:nil];
+                    [fm moveItemAtPath:foundImg toPath:finalImg error:nil];
+                    imgPath = finalImg;
+                }
+                [fm removeItemAtPath:unDir error:nil];
+            }
+            [fm removeItemAtPath:dest error:nil];
+        }
+
+        NSString *actual = errMsg ? nil : sha256OfFile(imgPath);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            self.checkButton.enabled = YES;
+            self.cloudBuildButton.enabled = YES;
+            if (errMsg) {
+                [self releaseAuthRef];
+                self.updateButton.enabled = YES;
+                self.updateButton.title = @"重试";
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = errMsg;
+                [self updateMenuBarBadge:@"" detail:@"状态：解压或校验失败"];
+                return;
+            }
+            if (expected.length > 0 && ![actual isEqualToString:expected]) {
+                [fm removeItemAtPath:imgPath error:nil];
+                [self releaseAuthRef];
+                self.updateButton.enabled = YES;
+                self.updateButton.title = @"重试";
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = @"SHA-256 校验失败";
+                [self updateMenuBarBadge:@"" detail:@"状态：SHA-256 校验失败"];
+                return;
+            }
+            if (self.dryRunSwitch.state == NSControlStateValueOn || !kernelSupportsOtaFlash() || !self.authRef) {
+                [self releaseAuthRef];
+                self.progressBar.doubleValue = 100.0;
+                self.updateButton.title = @"已就绪";
+                self.updateButton.enabled = NO;
+                self.progressLabel.textColor = [NSColor systemGreenColor];
+                self.progressLabel.stringValue = @"✓ 校验通过并已暂存（A/B 演练模式）";
+                [self updateMenuBarBadge:@"" detail:@"状态：下载校验完成（演练模式）"];
+                [self postNotification:@"UniXNU 更新下载完成" body:@"校验通过并已暂存（演练模式）。"];
+                return;
+            }
+            [self flashInactiveSlotWithPath:imgPath sha256:actual];
+        });
+    });
+}
+
+- (void)pollFlashProgress {
+    NSString *raw = otaFlashStatusRaw();
+    NSString *st = @"", *slot = @"?";
+    uint64_t done = 0, total = 0;
+    for (NSString *tok in [raw componentsSeparatedByString:@" "]) {
+        if ([tok hasPrefix:@"state="]) st = [tok substringFromIndex:6];
+        else if ([tok hasPrefix:@"slot="]) slot = [[tok substringFromIndex:5] uppercaseString];
+        else if ([tok hasPrefix:@"done="]) done = (uint64_t)strtoull([[tok substringFromIndex:5] UTF8String], NULL, 10);
+        else if ([tok hasPrefix:@"total="]) total = (uint64_t)strtoull([[tok substringFromIndex:6] UTF8String], NULL, 10);
+    }
+    if (total > 0) {
+        double pct = (double)done * 100.0 / (double)total;
+        self.progressBar.doubleValue = pct;
+        if ([st isEqualToString:@"writing"]) {
+            self.updateButton.title = [NSString stringWithFormat:@"写盘 %.0f%%", pct];
+            self.progressLabel.stringValue = [NSString stringWithFormat:@"正在写入备用槽位 %@… %.1f / %.1f MB",
+                                              slot, done / 1048576.0, total / 1048576.0];
+        } else if ([st isEqualToString:@"verifying"]) {
+            self.updateButton.title = [NSString stringWithFormat:@"回读 %.0f%%", pct];
+            self.progressLabel.stringValue = [NSString stringWithFormat:@"正在从 UFS LUN4 回读核验 SHA-256… %.0f%%", pct];
+        }
+    }
+}
+
+- (void)flashInactiveSlotWithPath:(NSString *)dest sha256:(NSString *)sha256 {
+    self.busy = YES;
+    self.checkButton.enabled = NO;
+    self.cloudBuildButton.enabled = NO;
+    self.updateButton.enabled = NO;
+    self.updateButton.title = @"写盘中…";
+    self.progressBar.hidden = NO;
+    self.progressBar.doubleValue = 0.0;
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = @"正在写入非活动备用槽（Stage 2a）…";
+
+    self.flashPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                           target:self
+                                                         selector:@selector(pollFlashProgress)
+                                                         userInfo:nil
+                                                          repeats:YES];
+
+    NSString *part = self.manifest[@"partition"] ?: @"vendor_boot";
+    NSString *argVal = [NSString stringWithFormat:@"kern.unixnu_ota_flash=%@:%@:%@", part, sha256, dest];
+    AuthorizationRef auth = self.authRef;
+    self.authRef = NULL;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *args[3] = { (char *)"-w", (char *)[argVal UTF8String], NULL };
+        FILE *pipe = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        OSStatus st = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, args, &pipe);
+#pragma clang diagnostic pop
+        if (pipe) {
+            char tmp[256];
+            while (fgets(tmp, sizeof(tmp), pipe) != NULL) {}
+            pclose(pipe);
+        }
+        NSString *finalStatus = otaFlashStatusRaw();
+        BOOL ok = (st == errAuthorizationSuccess && [finalStatus containsString:@"state=verified"]);
+        BOOL switched = NO;
+        if (ok && kernelSupportsOtaSlotCtrl()) {
+            char *swArgs[3] = { (char *)"-w", (char *)"kern.unixnu_ota_slot_ctrl=switch_slot", NULL };
+            FILE *swPipe = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            OSStatus swSt = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, swArgs, &swPipe);
+#pragma clang diagnostic pop
+            if (swPipe) {
+                char tmp[256];
+                while (fgets(tmp, sizeof(tmp), swPipe) != NULL) {}
+                pclose(swPipe);
+            }
+            switched = (swSt == errAuthorizationSuccess);
+        }
+        AuthorizationFree(auth, kAuthorizationFlagDefaults);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.flashPollTimer invalidate];
+            self.flashPollTimer = nil;
+            self.busy = NO;
+            self.checkButton.enabled = YES;
+            self.cloudBuildButton.enabled = YES;
+            [self refreshSlotStatus];
+            if (ok && switched) {
+                cleanupStagedImages();
+                BOOL sOk = NO, sUnboot = NO;
+                NSString *newAct = nil, *newTgt = nil;
+                otaSlotSummary(&sOk, &newAct, &newTgt, &sUnboot);
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                [ud setObject:sha256 forKey:@"lastFlashedSha256"];
+                [ud setObject:(self.manifest[@"version"] ?: @"") forKey:@"lastFlashedVersion"];
+                if ([self.manifest[@"notes"] isKindOfClass:[NSString class]]) {
+                    [ud setObject:self.manifest[@"notes"] forKey:@"lastFlashedNotes"];
+                }
+                if (self.manifest[@"run_id"]) {
+                    [ud setObject:[NSString stringWithFormat:@"%@", self.manifest[@"run_id"]] forKey:@"lastFlashedRunId"];
+                }
+                if (newAct.length > 0) {
+                    [ud setObject:newAct forKey:@"pendingTargetSlot"];
+                    [ud setObject:(self.manifest[@"version"] ?: @"OTA") forKey:@"pendingVersion"];
+                }
+                [ud synchronize];
+                self.rollbackBanner = nil;
+                self.readyToReboot = YES;
+                self.checkButton.enabled = NO;
+                self.cloudBuildButton.enabled = NO;
+                self.progressBar.doubleValue = 100.0;
+                self.updateButton.title = @"立即重新启动";
+                self.updateButton.enabled = YES;
+                self.progressLabel.textColor = [NSColor systemGreenColor];
+                self.progressLabel.stringValue = @"✓ 已写入备用槽、核验并切槽（已清理临时镜像），重启生效";
+            } else if (ok) {
+                cleanupStagedImages();
+                self.progressBar.doubleValue = 100.0;
+                self.updateButton.title = @"已写盘";
+                self.updateButton.enabled = NO;
+                self.progressLabel.textColor = [NSColor systemGreenColor];
+                self.progressLabel.stringValue = @"✓ 已写入备用槽并核验通过（已清理临时镜像，未切槽）";
+            } else {
+                self.updateButton.title = @"重试";
+                self.updateButton.enabled = YES;
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"写盘失败：%@", finalStatus.length ? finalStatus : @"sysctl 拒绝"];
+            }
+        });
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (error) {
+        self.busy = NO;
+        self.checkButton.enabled = YES;
+        self.cloudBuildButton.enabled = YES;
+        self.updateButton.enabled = YES;
+        self.updateButton.title = @"重试";
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"下载失败：%@", error.localizedDescription];
+    }
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        UniXNUUpdaterApp *delegate = [[UniXNUUpdaterApp alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}

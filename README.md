@@ -1,0 +1,45 @@
+# UniXNU Updater
+
+> **本软件完全免费开源，请勿付费购买，谨防上当受骗。**
+
+面向 **UniXNU (macOS on ARM64)** 设备的原生 macOS 图形化更新器，采用原生 AppKit / macOS 系统设置「软件更新」风格设计，支持 **个人 Fork GitHub Actions 云构建 Artifact OTA**、**A/B 双槽安全切槽与历史回退**、以及 **用户态组件免重启热更新**。
+
+---
+
+## 核心特性
+
+- **零公开二进制分发（个人 Fork 云构建模式）**：
+  - 只需配置你自己的设备仓库 Fork 与 Fine-Grained PAT（本地 `IOPlatformUUID` 绑定 AES-256-CBC 加密保存，不上传任何第三方）；
+  - 自动检测上游仓库最新提交（`commits/main`）、`ota-changelog.json` 与最新 Release 说明；
+  - 一键同步上游（`merge-upstream`）并触发个人仓库 GitHub Actions 云端构建，实时展示步骤级构建进度、编译机排队状态与失败步骤诊断。
+- **6 线程断点续传 + A/B 双槽安全更新**：
+  - 支持 HTTP Range 6 线程分块下载与退出后断点续传；
+  - 支持 UFS LUN 4 非活动备用槽写入 + 回读 SHA-256 核验 + 原子切槽（无内核写盘接口时自动保持「安全演练模式」）；
+  - 支持 **「历史回退…」**：从个人仓库最近成功构建的任意历史版本一键切换/回退。
+- **用户态组件免重启热更新（对标 macOS「其他可用更新」）**：
+  - 自动比对磁盘文件 SHA-256，发现新版用户态守护进程（如 `uke-rotationsync`）时平滑展开「其他可用更新」卡片；
+  - 授权后直接原子安装并重启服务，无需重启系统。
+- **原生体验细节**：
+  - 原生 Markdown 富文本渲染更新日志；
+  - 顶部 `ⓘ` 按钮弹出毛玻璃卡片式当前版本详情 Sheet；
+  - 菜单栏原生 SF Symbols 状态指示。
+
+## 安全设计
+
+- **零 Shell 注入面**：提权安装用户态组件时直接通过 `argv[]` 调用 `/usr/bin/install` 与 `/bin/launchctl`，严禁调用 `/bin/sh -c`；
+- **精确路径与服务白名单**：仅允许预审核的精确目标路径、权限位（`0755`/`0644`）与服务名；
+- **强制完整性与签名校验**：强制要求 64 位 SHA-256 校验通过，可执行文件安装前强制通过 `codesign --verify --strict`；
+- **私有暂存目录防竞态**：使用用户独占 `0700` 缓存目录 + 随机 UUID 子目录，并拒绝向符号链接目标写入；
+- **云端传输隔离**：GitHub Actions 模式下仅允许 `https://` 下载。
+
+## 本地编译（macOS）
+
+```bash
+chmod +x scripts/build-macos.sh
+./scripts/build-macos.sh 0.3.4
+open "build/UniXNU Updater.app"
+```
+
+## 开源协议
+
+本项目基于 [BSD-2-Clause-Patent](LICENSE) 协议开源。

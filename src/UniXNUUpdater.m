@@ -295,6 +295,24 @@ static NSAttributedString *renderMarkdownAttributedString(NSString *raw, CGFloat
     return out;
 }
 
+static uint64_t detectedPhysicalMemoryBytes(void) {
+    uint64_t memBytes = 0;
+    size_t len = sizeof(memBytes);
+    if (sysctlbyname("hw.memsize", &memBytes, &len, NULL, 0) == 0 && memBytes > 0) {
+        return memBytes;
+    }
+    return [[NSProcessInfo processInfo] physicalMemory];
+}
+
+static NSString *detectedRamSku(void) {
+    static const uint64_t kTenGiB = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+    return (detectedPhysicalMemoryBytes() >= kTenGiB) ? @"12g" : @"8g";
+}
+
+static NSString *detectedRamDisplayString(void) {
+    return [detectedRamSku() isEqualToString:@"12g"] ? @"12 GB" : @"8 GB";
+}
+
 static NSString *osBuildSummary(void) {
     char buf[128] = {0};
     size_t len = sizeof(buf) - 1;
@@ -586,6 +604,22 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     return t.length > 0 ? t : kDefaultWorkflowFile;
 }
 
+- (NSString *)ramSkuPreference {
+    NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:@"ramSkuPreference"];
+    if ([v isEqualToString:@"8g"] || [v isEqualToString:@"12g"] || [v isEqualToString:@"auto"]) {
+        return v;
+    }
+    return @"auto";
+}
+
+- (NSString *)effectiveRamSkuForDispatch {
+    NSString *pref = [self ramSkuPreference];
+    if ([pref isEqualToString:@"8g"] || [pref isEqualToString:@"12g"]) {
+        return pref;
+    }
+    return detectedRamSku();
+}
+
 - (BOOL)isGitHubChannelSelected {
     return self.channelPopup.indexOfSelectedItem == 1;
 }
@@ -657,7 +691,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     instL.font = [NSFont systemFontOfSize:13.0];
     [tc addSubview:instL];
 
-    NSTextField *instR = [NSTextField labelWithString:osBuildSummary()];
+    NSTextField *instR = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · %@", osBuildSummary(), detectedRamDisplayString()]];
     instR.frame = NSMakeRect(86, 56, cw - 124, 18);
     instR.alignment = NSTextAlignmentRight;
     instR.font = [NSFont systemFontOfSize:12.0];
@@ -719,7 +753,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     self.updateTitle.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
     [uc addSubview:self.updateTitle];
 
-    self.updateSize = [NSTextField labelWithString:@"Xiaomi Pad 7 (uke)"];
+    self.updateSize = [NSTextField labelWithString:[NSString stringWithFormat:@"Xiaomi Pad 7 (uke · %@ RAM)", detectedRamDisplayString()]];
     self.updateSize.frame = NSMakeRect(66, 146, cw - 246, 17);
     self.updateSize.font = [NSFont systemFontOfSize:11.5];
     self.updateSize.textColor = [NSColor secondaryLabelColor];
@@ -1363,7 +1397,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     NSView *sc = specCard.contentView;
 
     NSArray<NSArray<NSString *> *> *rows = @[
-        @[@"设备平台", @"Xiaomi Pad 7 (uke · SM7675 / Adreno 732)"],
+        @[@"设备平台", [NSString stringWithFormat:@"Xiaomi Pad 7 (uke · SM7675 / %@ RAM)", detectedRamDisplayString()]],
         @[@"当前启动槽", [NSString stringWithFormat:@"槽位 %@%@ · 内核 %@",
                       act.length ? [act uppercaseString] : @"?",
                       bootlun.length ? [NSString stringWithFormat:@" (LUN%@)", bootlun] : @"",
@@ -1499,28 +1533,46 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     alert.messageText = @"配置个人 GitHub Actions 更新源";
     alert.informativeText = @"令牌将加密保存在本机（设备绑定 AES-256），不上传第三方。仓库可直接粘贴 GitHub 网址或 owner/repo；点击「?」可查看创建步骤并直达 GitHub。";
 
-    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 404, 184)];
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 404, 218)];
 
     NSTextField *l1 = [NSTextField labelWithString:@"我的仓库 (owner/repo):"];
-    l1.frame = NSMakeRect(0, 158, 142, 18);
+    l1.frame = NSMakeRect(0, 192, 142, 18);
     l1.font = [NSFont systemFontOfSize:12.0];
-    NSTextField *fRepo = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 156, 258, 22)];
+    NSTextField *fRepo = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 190, 258, 22)];
     fRepo.placeholderString = @"your-name/UniXNU-uke-macOS";
     fRepo.stringValue = [self ghUserRepo];
 
     NSTextField *l2 = [NSTextField labelWithString:@"上游更新源:"];
-    l2.frame = NSMakeRect(0, 126, 142, 18);
+    l2.frame = NSMakeRect(0, 160, 142, 18);
     l2.font = [NSFont systemFontOfSize:12.0];
-    NSTextField *fUp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 124, 258, 22)];
+    NSTextField *fUp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 158, 258, 22)];
     fUp.placeholderString = kDefaultUpstreamRepo;
     fUp.stringValue = [self ghUpstreamRepo];
 
     NSTextField *l3 = [NSTextField labelWithString:@"构建工作流:"];
-    l3.frame = NSMakeRect(0, 94, 142, 18);
+    l3.frame = NSMakeRect(0, 128, 142, 18);
     l3.font = [NSFont systemFontOfSize:12.0];
-    NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(146, 92, 258, 24)];
+    NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(146, 126, 258, 24)];
     [fWf addItemsWithObjectValues:@[@"build-kernel-min.yml", @"package.yml", @"build-kernel.yml"]];
     fWf.stringValue = [self ghWorkflowFile];
+
+    NSTextField *lRam = [NSTextField labelWithString:@"内存规格 (RAM SKU):"];
+    lRam.frame = NSMakeRect(0, 94, 142, 18);
+    lRam.font = [NSFont systemFontOfSize:12.0];
+    NSPopUpButton *fRam = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(146, 91, 258, 24) pullsDown:NO];
+    [fRam addItemsWithTitles:@[
+        [NSString stringWithFormat:@"自动检测 (推荐 · %@)", detectedRamDisplayString()],
+        @"8 GB",
+        @"12 GB"
+    ]];
+    NSString *curRamPref = [self ramSkuPreference];
+    if ([curRamPref isEqualToString:@"8g"]) {
+        [fRam selectItemAtIndex:1];
+    } else if ([curRamPref isEqualToString:@"12g"]) {
+        [fRam selectItemAtIndex:2];
+    } else {
+        [fRam selectItemAtIndex:0];
+    }
 
     NSTextField *l4 = [NSTextField labelWithString:@"GitHub PAT (加密保存):"];
     l4.frame = NSMakeRect(0, 60, 142, 18);
@@ -1559,7 +1611,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     tip.font = [NSFont systemFontOfSize:10.5];
     tip.textColor = [NSColor secondaryLabelColor];
 
-    for (NSView *v in @[l1, fRepo, l2, fUp, l3, fWf, l4, fPat, helpBtn, l5, fExp, b30, b90, b365, tip]) [box addSubview:v];
+    for (NSView *v in @[l1, fRepo, l2, fUp, l3, fWf, lRam, fRam, l4, fPat, helpBtn, l5, fExp, b30, b90, b365, tip]) [box addSubview:v];
     alert.accessoryView = box;
     [alert addButtonWithTitle:@"保存"];
     [alert addButtonWithTitle:@"取消"];
@@ -1570,6 +1622,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         [ud setObject:normalizeGitHubRepo(fUp.stringValue) forKey:@"ghUpstreamRepo"];
         [ud setObject:[fWf.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                forKey:@"ghWorkflowFile"];
+        NSInteger ramIdx = fRam.indexOfSelectedItem;
+        NSString *ramPref = (ramIdx == 1) ? @"8g" : ((ramIdx == 2) ? @"12g" : @"auto");
+        [ud setObject:ramPref forKey:@"ramSkuPreference"];
         [ud setObject:[fExp.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                forKey:@"ghPatExpiryDate"];
         [ud synchronize];
@@ -2261,6 +2316,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSMutableURLRequest *req = [self githubRequest:dispUrl method:@"POST" pat:pat];
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 
+        NSString *ramSku = [self effectiveRamSkuForDispatch];
         NSDictionary *inputs = @{};
         if ([wf isEqualToString:@"build-kernel-min.yml"]) {
             inputs = @{
@@ -2268,6 +2324,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 @"core_repository": @"TongHuaQWQ/UniXNU",
                 @"core_ref": @"macos",
                 @"skip_prelink": @"false",
+                @"ram_sku": ramSku,
             };
         } else if ([wf isEqualToString:@"package.yml"]) {
             inputs = @{ @"os": @"macos-27.3-uke" };
@@ -2296,7 +2353,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     self.progressBar.indeterminate = YES;
                     [self.progressBar startAnimation:nil];
                     self.progressLabel.textColor = [NSColor systemOrangeColor];
-                    self.progressLabel.stringValue = @"已触发云端构建，正在等待 GitHub 创建新任务…";
+                    self.progressLabel.stringValue = [NSString stringWithFormat:@"已触发云端构建 (RAM: %@)，正在等待 GitHub 创建新任务…", [ramSku uppercaseString]];
                     [self updateMenuBarSymbol:@"clock" text:@" 启动" detail:@"已触发云构建，等待创建任务…"];
                     [self postNotification:@"UniXNU 云构建已启动"
                                       body:[NSString stringWithFormat:@"已在 %@ 触发 %@", repo, wf]];
@@ -2535,7 +2592,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         if (!data) {
             self.manifest = nil;
             self.updateTitle.stringValue = @"你的 UniXNU 已是最新";
-            self.updateSize.stringValue = @"Xiaomi Pad 7 (uke) · macOS 27.3";
+            self.updateSize.stringValue = [NSString stringWithFormat:@"Xiaomi Pad 7 (uke · %@ RAM) · macOS 27.3", detectedRamDisplayString()];
             self.notesLabel.stringValue = @"未发现本地推送的更新包（/Users/Shared/unixnu-ota/manifest.json）。";
             self.updateButton.enabled = NO;
             return;

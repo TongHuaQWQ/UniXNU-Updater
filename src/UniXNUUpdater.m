@@ -736,6 +736,12 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
     }
 }
 
+@interface FlippedClipDocumentView : NSView
+@end
+@implementation FlippedClipDocumentView
+- (BOOL)isFlipped { return YES; }
+@end
+
 @interface UniXNUUpdaterApp : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate, NSURLSessionTaskDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSStatusItem *statusItem;
@@ -791,6 +797,9 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSButton      *userlandInfoButton;
 @property (strong) NSButton      *userlandInstallButton;
 @property (strong) NSArray<NSDictionary *> *pendingUserlandUpdates;
+@property (strong) NSArray<NSButton *> *userlandSheetCheckboxes;
+@property (strong) NSTextField   *userlandSheetSummaryLabel;
+@property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
 @property (assign) BOOL           userlandBusy;
 @property (strong) NSTextField   *configExpiryField;
@@ -1487,32 +1496,57 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     [self setUserlandCardVisible:YES];
 }
 
+- (void)refreshUserlandSheetSummary {
+    NSUInteger selCount = 0;
+    int64_t selBytes = 0;
+    BOOL allStage = YES;
+    NSArray<NSDictionary *> *items = self.pendingUserlandUpdates;
+    for (NSUInteger i = 0; i < self.userlandSheetCheckboxes.count && i < items.count; i++) {
+        if (self.userlandSheetCheckboxes[i].state == NSControlStateValueOn) {
+            selCount++;
+            selBytes += [items[i][@"size_bytes"] longLongValue];
+            if (![items[i][@"kind"] isEqualToString:@"bundle_stage"]) allStage = NO;
+        }
+    }
+    if (selCount == 0) {
+        self.userlandSheetSummaryLabel.stringValue = @"未选择任何更新项";
+        self.userlandSheetInstallButton.title = @"立即安装";
+        self.userlandSheetInstallButton.enabled = NO;
+    } else {
+        NSString *sizeStr = selBytes >= 1048576
+            ? [NSString stringWithFormat:@"%.1f MB", (double)selBytes / 1048576.0]
+            : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)selBytes / 1024.0)];
+        self.userlandSheetSummaryLabel.stringValue = [NSString stringWithFormat:@"已选 %lu 项 · 共 %@", (unsigned long)selCount, sizeStr];
+        self.userlandSheetInstallButton.title = allStage ? @"下载校验" : @"立即安装";
+        self.userlandSheetInstallButton.enabled = !self.userlandBusy;
+    }
+}
+
+- (IBAction)userlandSheetCheckboxChanged:(id)sender {
+    [self refreshUserlandSheetSummary];
+}
+
+- (IBAction)installSelectedFromUserlandSheet:(id)sender {
+    NSMutableArray<NSDictionary *> *chosen = [NSMutableArray array];
+    NSArray<NSDictionary *> *items = self.pendingUserlandUpdates;
+    for (NSUInteger i = 0; i < self.userlandSheetCheckboxes.count && i < items.count; i++) {
+        if (self.userlandSheetCheckboxes[i].state == NSControlStateValueOn) {
+            [chosen addObject:items[i]];
+        }
+    }
+    if (self.versionInfoSheet) {
+        [self.window endSheet:self.versionInfoSheet];
+        self.versionInfoSheet = nil;
+    }
+    if (chosen.count > 0) {
+        [self installSelectedUserlandItems:chosen];
+    }
+}
+
 - (IBAction)showUserlandDetails:(id)sender {
     if (self.pendingUserlandUpdates.count == 0) return;
-    NSMutableString *md = [NSMutableString string];
-    for (NSDictionary *item in self.pendingUserlandUpdates) {
-        NSString *name = item[@"name"] ?: @"组件";
-        NSString *ver  = item[@"version"] ?: @"";
-        NSString *path = item[@"install_path"] ?: @"";
-        NSString *notes = item[@"notes"] ?: @"优化与稳定性修复";
-        BOOL isStage = [item[@"kind"] isEqualToString:@"bundle_stage"];
-        NSString *catLabel = nil;
-        resolveUserlandCategoryVisual(item, NO, NULL, NULL, &catLabel);
-        [md appendFormat:@"### [%@] %@ (%@)\n", catLabel ?: @"组件", name, ver];
-        if (isStage) {
-            NSString *bname = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
-            NSString *sysExec = activeSystemMetalV2ExecPath(item[@"executable_relpath"]);
-            NSString *sysSha = sysExec ? [sha256OfFile(sysExec) lowercaseString] : nil;
-            if (sysExec && sysSha.length >= 12) {
-                [md appendFormat:@"- 当前系统已加载：`%@` (`%@…`)\n", [sysExec stringByDeletingLastPathComponent], [sysSha substringToIndex:12]];
-            }
-            [md appendFormat:@"- 校验暂存路径：`%@`\n", [userStageDir() stringByAppendingPathComponent:bname]];
-        } else {
-            [md appendFormat:@"- 安装路径：`%@`\n", path];
-        }
-        [md appendFormat:@"- %@\n\n", notes];
-    }
-    const CGFloat sw = 420.0, sh = 310.0, spad = 18.0, scw = sw - spad * 2.0;
+    NSArray<NSDictionary *> *items = self.pendingUserlandUpdates;
+    const CGFloat sw = 486.0, sh = 410.0, spad = 20.0, scw = sw - spad * 2.0;
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, sw, sh)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView)
                                                   backing:NSBackingStoreBuffered
@@ -1527,30 +1561,124 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     vfx.state = NSVisualEffectStateActive;
     sheet.contentView = vfx;
 
-    NSTextField *t = [NSTextField labelWithString:@"用户态组件更新详情（免重启热更新）"];
-    t.frame = NSMakeRect(spad, sh - 40, scw, 20);
-    t.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+    NSTextField *t = [NSTextField labelWithString:@"可用更新"];
+    t.frame = NSMakeRect(spad, sh - 38, scw, 22);
+    t.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightBold];
     [vfx addSubview:t];
 
-    NSBox *card = makeMacOS27Card(NSMakeRect(spad, 54, scw, sh - 104));
+    NSTextField *sub = [NSTextField labelWithString:@"选择要安装的软件更新和系统组件"];
+    sub.frame = NSMakeRect(spad, sh - 58, scw, 16);
+    sub.font = [NSFont systemFontOfSize:12.0];
+    sub.textColor = [NSColor secondaryLabelColor];
+    [vfx addSubview:sub];
+
+    NSBox *card = makeMacOS27Card(NSMakeRect(spad, 56, scw, sh - 124));
     [vfx addSubview:card];
-    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 8, scw - 20, sh - 120)];
+
+    CGFloat svW = scw - 8.0, svH = sh - 132.0;
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(4, 4, svW, svH)];
     sv.hasVerticalScroller = YES;
+    sv.autohidesScrollers = YES;
     sv.drawsBackground = NO;
     sv.borderType = NSNoBorder;
-    NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scw - 34, sh - 120)];
-    tv.editable = NO;
-    tv.drawsBackground = NO;
-    [tv.textStorage setAttributedString:renderMarkdownAttributedString(md, 12.0)];
-    sv.documentView = tv;
+
+    const CGFloat rowH = 84.0;
+    CGFloat docH = MAX(svH, rowH * (CGFloat)items.count);
+    FlippedClipDocumentView *doc = [[FlippedClipDocumentView alloc] initWithFrame:NSMakeRect(0, 0, svW - 14.0, docH)];
+    NSMutableArray<NSButton *> *cbs = [NSMutableArray arrayWithCapacity:items.count];
+
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSDictionary *item = items[i];
+        CGFloat y = rowH * (CGFloat)i;
+        NSView *row = [[FlippedClipDocumentView alloc] initWithFrame:NSMakeRect(0, y, svW - 14.0, rowH)];
+
+        NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(userlandSheetCheckboxChanged:)];
+        cb.frame = NSMakeRect(12, 32, 20, 20);
+        cb.state = NSControlStateValueOn;
+        cb.tag = (NSInteger)i;
+        [row addSubview:cb];
+        [cbs addObject:cb];
+
+        NSImage *iconImg = nil;
+        NSColor *iconTint = nil;
+        NSString *catLabel = nil;
+        resolveUserlandCategoryVisual(item, NO, &iconImg, &iconTint, &catLabel);
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(38, 24, 34, 34)];
+        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+        iv.image = iconImg;
+        iv.contentTintColor = iconTint;
+        [row addSubview:iv];
+
+        NSString *name = item[@"name"] ?: @"组件";
+        NSString *ver  = item[@"version"] ?: @"";
+        int64_t bytes = [item[@"size_bytes"] longLongValue];
+        NSString *szStr = bytes >= 1048576
+            ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / 1048576.0]
+            : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
+
+        CGFloat textX = 82.0, textW = (svW - 14.0) - textX - 12.0;
+        NSTextField *nameL = [NSTextField labelWithString:name];
+        nameL.frame = NSMakeRect(textX, 10, textW, 18);
+        nameL.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+        nameL.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row addSubview:nameL];
+
+        NSString *metaStr = ver.length
+            ? [NSString stringWithFormat:@"%@ · %@ · %@", catLabel ?: @"组件", ver, szStr]
+            : [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"组件", szStr];
+        NSTextField *metaL = [NSTextField labelWithString:metaStr];
+        metaL.frame = NSMakeRect(textX, 29, textW, 15);
+        metaL.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+        metaL.textColor = [NSColor secondaryLabelColor];
+        metaL.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row addSubview:metaL];
+
+        NSString *desc = item[@"notes"] ?: @"优化与稳定性修复";
+        if ([item[@"kind"] isEqualToString:@"bundle_stage"]) {
+            NSString *sysExec = activeSystemMetalV2ExecPath(item[@"executable_relpath"]);
+            NSString *sysSha = sysExec ? [sha256OfFile(sysExec) lowercaseString] : nil;
+            if (sysSha.length >= 8) {
+                desc = [NSString stringWithFormat:@"当前系统 %@… · %@", [sysSha substringToIndex:8], desc];
+            }
+        }
+        NSTextField *descL = [NSTextField wrappingLabelWithString:desc];
+        descL.frame = NSMakeRect(textX, 46, textW, 32);
+        descL.font = [NSFont systemFontOfSize:11.0];
+        descL.textColor = [NSColor tertiaryLabelColor];
+        descL.maximumNumberOfLines = 2;
+        descL.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row addSubview:descL];
+
+        if (i + 1 < items.count) {
+            [row addSubview:makeSoftSep(NSMakeRect(38, rowH - 1.0, (svW - 14.0) - 50.0, 0.5))];
+        }
+        [doc addSubview:row];
+    }
+    sv.documentView = doc;
     [card.contentView addSubview:sv];
+    self.userlandSheetCheckboxes = cbs;
 
-    NSButton *doneBtn = [NSButton buttonWithTitle:@"完成" target:self action:@selector(closeVersionInfoSheet:)];
-    doneBtn.bezelStyle = NSBezelStyleRounded;
-    doneBtn.keyEquivalent = @"\r";
-    doneBtn.frame = NSMakeRect(sw - spad - 76, 14, 76, 28);
-    [vfx addSubview:doneBtn];
+    NSTextField *sumL = [NSTextField labelWithString:@""];
+    sumL.frame = NSMakeRect(spad, 18, scw - 188, 18);
+    sumL.font = [NSFont systemFontOfSize:11.5];
+    sumL.textColor = [NSColor secondaryLabelColor];
+    [vfx addSubview:sumL];
+    self.userlandSheetSummaryLabel = sumL;
 
+    NSButton *cancelBtn = [NSButton buttonWithTitle:@"取消" target:self action:@selector(closeVersionInfoSheet:)];
+    cancelBtn.bezelStyle = NSBezelStyleRounded;
+    cancelBtn.keyEquivalent = @"\033";
+    cancelBtn.frame = NSMakeRect(sw - spad - 172, 14, 76, 28);
+    [vfx addSubview:cancelBtn];
+
+    NSButton *instBtn = [NSButton buttonWithTitle:@"立即安装" target:self action:@selector(installSelectedFromUserlandSheet:)];
+    instBtn.bezelStyle = NSBezelStyleRounded;
+    instBtn.keyEquivalent = @"\r";
+    instBtn.frame = NSMakeRect(sw - spad - 88, 14, 88, 28);
+    [vfx addSubview:instBtn];
+    self.userlandSheetInstallButton = instBtn;
+
+    [self refreshUserlandSheetSummary];
     [self.window beginSheet:sheet completionHandler:nil];
 }
 
@@ -1657,7 +1785,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (IBAction)installUserlandUpdates:(id)sender {
     if (self.userlandBusy || self.pendingUserlandUpdates.count == 0) return;
-    NSArray<NSDictionary *> *items = [self.pendingUserlandUpdates copy];
+    [self installSelectedUserlandItems:[self.pendingUserlandUpdates copy]];
+}
+
+- (void)installSelectedUserlandItems:(NSArray<NSDictionary *> *)selectedItems {
+    if (self.userlandBusy || selectedItems.count == 0) return;
+    NSArray<NSDictionary *> *items = [selectedItems copy];
     BOOL isGitHubMode = [self isGitHubChannelSelected];
     BOOL needsRootAuth = NO;
     for (NSDictionary *item in items) {

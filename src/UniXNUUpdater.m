@@ -15,6 +15,7 @@
 
 static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
 static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
+static NSString *const kUpdaterSelfRepo     = @"TongHuaQWQ/UniXNU-Updater";
 static NSString *const kDefaultWorkflowFile = @"build-kernel-min.yml";
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
@@ -22,6 +23,102 @@ static NSString *const kKeychainAccount     = @"github-pat";
 static NSString *appBundleVersionString(void) {
     NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     return (v.length > 0) ? v : @"0.3.5";
+}
+
+static NSComparisonResult compareSemVer(NSString *a, NSString *b) {
+    NSString *sa = [[a ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSString *sb = [[b ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if ([sa hasPrefix:@"v"]) sa = [sa substringFromIndex:1];
+    if ([sb hasPrefix:@"v"]) sb = [sb substringFromIndex:1];
+    NSArray<NSString *> *pa = [sa componentsSeparatedByString:@"."];
+    NSArray<NSString *> *pb = [sb componentsSeparatedByString:@"."];
+    NSUInteger n = MAX(pa.count, pb.count);
+    for (NSUInteger i = 0; i < n; i++) {
+        NSInteger va = (i < pa.count) ? [pa[i] integerValue] : 0;
+        NSInteger vb = (i < pb.count) ? [pb[i] integerValue] : 0;
+        if (va < vb) return NSOrderedAscending;
+        if (va > vb) return NSOrderedDescending;
+    }
+    return NSOrderedSame;
+}
+
+static BOOL fileStartsWithShebang(NSString *path) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return NO;
+    NSData *d = [fh readDataOfLength:2];
+    [fh closeFile];
+    if (d.length < 2) return NO;
+    const uint8_t *b = (const uint8_t *)d.bytes;
+    return (b[0] == '#' && b[1] == '!');
+}
+
+static void resolveUserlandCategoryVisual(NSDictionary *item, BOOL multi, NSImage **outImg, NSColor **outTint, NSString **outLabel) {
+    NSString *symName = @"puzzlepiece.extension.fill";
+    NSColor *tint = [NSColor controlAccentColor];
+    NSString *label = @"用户态组件";
+    BOOL useAppIcon = NO;
+
+    if (multi) {
+        symName = @"square.stack.3d.up.fill";
+        tint = [NSColor controlAccentColor];
+        label = @"多项组件";
+    } else if ([item isKindOfClass:[NSDictionary class]]) {
+        NSString *kind = [item[@"kind"] lowercaseString] ?: @"";
+        NSString *path = [item[@"install_path"] lowercaseString] ?: @"";
+        NSString *name = [item[@"name"] lowercaseString] ?: @"";
+        NSString *cid  = [item[@"id"] lowercaseString] ?: @"";
+        NSString *cat  = [item[@"category"] lowercaseString] ?: @"";
+
+        if ([kind isEqualToString:@"app_self_update"] || [cat isEqualToString:@"app"] || [path containsString:@"unixnu updater.app"]) {
+            useAppIcon = YES;
+            symName = @"arrow.down.app.fill";
+            tint = [NSColor systemBlueColor];
+            label = @"软件更新";
+        } else if ([kind isEqualToString:@"bundle_stage"] || [cat isEqualToString:@"gpu"] || [name containsString:@"metal"] || [name containsString:@"gpu"]) {
+            symName = @"cube.transparent.fill";
+            tint = [NSColor systemPurpleColor];
+            label = @"GPU 驱动";
+        } else if ([cat isEqualToString:@"rotation"] || [path containsString:@"rotationsync"] || [cid containsString:@"rotation"]) {
+            symName = @"rectangle.landscape.rotate";
+            tint = [NSColor systemTealColor];
+            label = @"显示与旋转";
+        } else if ([cat isEqualToString:@"gunyah"] || [path containsString:@"uke-vmm"] || [path containsString:@"uke-linux"] ||
+                   [path containsString:@"uke-docker"] || [path containsString:@"gunyah-"]) {
+            symName = @"terminal.fill";
+            tint = [NSColor systemOrangeColor];
+            label = @"Gunyah 虚拟化";
+        } else if ([cat isEqualToString:@"npu"] || [path containsString:@"/npu/"] || [path containsString:@"x1e-"] ||
+                   [path containsString:@"island"] || [path containsString:@"bind-mount"]) {
+            symName = @"cpu.fill";
+            tint = [NSColor systemIndigoColor];
+            label = @"NPU / ANE";
+        } else if ([cat isEqualToString:@"sep"] || [path containsString:@"sep-"]) {
+            symName = @"lock.shield.fill";
+            tint = [NSColor systemGreenColor];
+            label = @"安全伴生";
+        } else if ([cat isEqualToString:@"service"] || [path containsString:@"markboot"] || [path containsString:@"wifi"] || [path containsString:@"dhcp"]) {
+            symName = @"network";
+            tint = [NSColor systemBlueColor];
+            label = @"系统服务";
+        }
+    }
+
+    if (outLabel) *outLabel = label;
+    if (useAppIcon && NSApp.applicationIconImage) {
+        if (outImg) *outImg = NSApp.applicationIconImage;
+        if (outTint) *outTint = nil;
+        return;
+    }
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:symName accessibilityDescription:label];
+        if (!img) img = [NSImage imageWithSystemSymbolName:@"puzzlepiece.extension" accessibilityDescription:label];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:24.0 weight:NSFontWeightRegular];
+        if (outImg) *outImg = [img imageWithSymbolConfiguration:cfg];
+        if (outTint) *outTint = tint;
+    } else {
+        if (outImg) *outImg = NSApp.applicationIconImage;
+        if (outTint) *outTint = nil;
+    }
 }
 
 static NSString *userStageDir(void) {
@@ -688,11 +785,13 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSBox         *updCardBox;
 @property (strong) NSBox         *userlandCardBox;
 @property (strong) NSBox         *cfgCardBox;
+@property (strong) NSImageView   *userlandIconView;
 @property (strong) NSTextField   *userlandTitle;
 @property (strong) NSTextField   *userlandSubtitle;
 @property (strong) NSButton      *userlandInfoButton;
 @property (strong) NSButton      *userlandInstallButton;
 @property (strong) NSArray<NSDictionary *> *pendingUserlandUpdates;
+@property (strong) NSDictionary  *updaterSelfUpdateItem;
 @property (assign) BOOL           userlandBusy;
 @property (strong) NSTextField   *configExpiryField;
 @property (strong) NSTextField   *slotStatusLabel;
@@ -1096,8 +1195,10 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     NSView *ulc = ulCard.contentView;
 
     NSImageView *ulIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 18, 32, 32)];
+    ulIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.userlandIconView = ulIcon;
     if (@available(macOS 11.0, *)) {
-        NSImage *uimg = [NSImage imageWithSystemSymbolName:@"puzzlepiece.extension" accessibilityDescription:@"用户态更新"];
+        NSImage *uimg = [NSImage imageWithSystemSymbolName:@"puzzlepiece.extension.fill" accessibilityDescription:@"用户态更新"];
         NSImageSymbolConfiguration *ucfg = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightRegular];
         ulIcon.image = [uimg imageWithSymbolConfiguration:ucfg];
         ulIcon.contentTintColor = [NSColor controlAccentColor];
@@ -1265,20 +1366,46 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
 }
 
 - (void)evaluateUserlandUpdatesFromManifest:(NSDictionary *)json {
-    NSArray *items = [json[@"userland_updates"] isKindOfClass:[NSArray class]] ? json[@"userland_updates"] : nil;
-    if (items.count == 0) {
+    NSMutableArray<NSDictionary *> *combined = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    void (^appendItems)(NSArray *) = ^(NSArray *arr) {
+        if (![arr isKindOfClass:[NSArray class]]) return;
+        for (NSDictionary *it in arr) {
+            if (![it isKindOfClass:[NSDictionary class]]) continue;
+            NSString *k = it[@"id"] ?: (it[@"install_path"] ?: (it[@"bundle_name"] ?: it[@"name"]));
+            if ([k isKindOfClass:[NSString class]] && k.length > 0) {
+                if ([seenKeys containsObject:k]) continue;
+                [seenKeys addObject:k];
+            }
+            [combined addObject:it];
+        }
+    };
+    if (self.updaterSelfUpdateItem) {
+        appendItems(@[self.updaterSelfUpdateItem]);
+    }
+    appendItems(json[@"userland_updates"]);
+    if ([self isGitHubChannelSelected] && [self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
+        appendItems(self.upstreamChangelogJson[@"userland_updates"]);
+    }
+
+    if (combined.count == 0) {
         self.pendingUserlandUpdates = nil;
         [self setUserlandCardVisible:NO];
         return;
     }
     NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
     int64_t totalBytes = 0;
-    for (NSDictionary *item in items) {
+    for (NSDictionary *item in combined) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
         NSString *kind = item[@"kind"] ?: @"file";
-        if ([kind isEqualToString:@"bundle_stage"]) {
+        if ([kind isEqualToString:@"app_self_update"]) {
+            NSString *remoteVer = item[@"version"] ?: @"";
+            if (remoteVer.length == 0 || compareSemVer(remoteVer, appBundleVersionString()) != NSOrderedDescending) {
+                continue; // Already running same or newer UniXNU Updater
+            }
+        } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
             NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
@@ -1322,23 +1449,40 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     NSString *sizeStr = totalBytes >= 1048576
         ? [NSString stringWithFormat:@"%.1f MB", (double)totalBytes / 1048576.0]
         : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)totalBytes / 1024.0)];
+
+    NSImage *catImg = nil;
+    NSColor *catTint = nil;
+    NSString *catLabel = nil;
+    resolveUserlandCategoryVisual(first, pending.count > 1, &catImg, &catTint, &catLabel);
+    if (catImg) {
+        self.userlandIconView.image = catImg;
+        self.userlandIconView.contentTintColor = catTint;
+    }
+
     BOOL allStageOnly = YES;
+    BOOL hasSelfUpdate = NO;
     for (NSDictionary *item in pending) {
-        if (![item[@"kind"] isEqualToString:@"bundle_stage"]) { allStageOnly = NO; break; }
+        NSString *k = item[@"kind"] ?: @"file";
+        if (![k isEqualToString:@"bundle_stage"]) allStageOnly = NO;
+        if ([k isEqualToString:@"app_self_update"]) hasSelfUpdate = YES;
     }
     if (pending.count == 1) {
-        self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新 · %@", firstName];
-        self.userlandSubtitle.stringValue = allStageOnly
-            ? [NSString stringWithFormat:@"版本 %@ · %@ · 校验暂存（需配套 trustcache）", firstVer, sizeStr]
-            : [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
+        self.userlandTitle.stringValue = [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"其他可用更新", firstName];
+        if (hasSelfUpdate) {
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"版本 %@ · %@ · 更新后自动重启本应用", firstVer, sizeStr];
+        } else {
+            self.userlandSubtitle.stringValue = allStageOnly
+                ? [NSString stringWithFormat:@"版本 %@ · %@ · 校验暂存（需配套 trustcache）", firstVer, sizeStr]
+                : [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
+        }
     } else {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项组件）", (unsigned long)pending.count];
         self.userlandSubtitle.stringValue = allStageOnly
             ? [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 校验暂存", firstName, sizeStr]
-            : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 免重启热更新", firstName, sizeStr];
+            : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 可一键更新", firstName, sizeStr];
     }
     self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
-    self.userlandInstallButton.title = allStageOnly ? @"下载校验" : @"立即安装";
+    self.userlandInstallButton.title = allStageOnly ? @"下载校验" : (hasSelfUpdate && pending.count == 1 ? @"立即更新" : @"立即安装");
     self.userlandInstallButton.enabled = !self.userlandBusy;
     [self setUserlandCardVisible:YES];
 }
@@ -1352,7 +1496,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *path = item[@"install_path"] ?: @"";
         NSString *notes = item[@"notes"] ?: @"优化与稳定性修复";
         BOOL isStage = [item[@"kind"] isEqualToString:@"bundle_stage"];
-        [md appendFormat:@"### %@ (%@)\n", name, ver];
+        NSString *catLabel = nil;
+        resolveUserlandCategoryVisual(item, NO, NULL, NULL, &catLabel);
+        [md appendFormat:@"### [%@] %@ (%@)\n", catLabel ?: @"组件", name, ver];
         if (isStage) {
             NSString *bname = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
             NSString *sysExec = activeSystemMetalV2ExecPath(item[@"executable_relpath"]);
@@ -1410,13 +1556,39 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
 
 static BOOL isAllowedUserlandInstallPath(NSString *path) {
     if (![path isKindOfClass:[NSString class]]) return NO;
-    // Strict exact-path allowlist (no loose prefixes or path traversal).
+    // Strict exact-path allowlist (only genuine userland components that cannot live in-kernel).
     static NSSet<NSString *> *allowed = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         allowed = [NSSet setWithArray:@[
+            // Updater self-update
+            @"/Applications/UniXNU Updater.app",
+            // Display & auto-rotation (requires CoreGraphics / WindowServer userland API)
             @"/usr/local/bin/uke-rotationsync",
             @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
+            // Gunyah EL2 VMM / Linux / Docker / GUI & Vulkan passthrough userland suite
+            @"/usr/local/bin/uke-vmm",
+            @"/usr/local/bin/uke-linux",
+            @"/usr/local/bin/uke-docker",
+            @"/usr/local/bin/gunyah-vfkit",
+            @"/usr/local/bin/gunyah-gui",
+            @"/usr/local/bin/gunyah-vkd",
+            // NPU / ANE & dynamic island userland daemons/tools
+            @"/private/var/ngpu/npu/bin/x1e-aned",
+            @"/private/var/ngpu/npu/bin/x1e-npud",
+            @"/private/var/ngpu/npu/bin/x1e-ane-stat",
+            @"/private/var/ngpu/npu/bin/x1e-npu-bench",
+            @"/private/var/ngpu/npu/bin/uke-bind-mount",
+            @"/private/var/ngpu/npu/bin/uke-island-setup",
+            @"/Library/LaunchDaemons/com.x1e.aned.plist",
+            @"/Library/LaunchDaemons/org.unixnu.npu-bootstrap.plist",
+            @"/Library/LaunchDaemons/org.unixnu.dynamic-island.plist",
+            // SEP companion userland tools
+            @"/usr/local/bin/uke-sep-tool",
+            @"/usr/local/bin/uke-sep-enroll",
+            @"/Library/LaunchDaemons/com.uke.sep-sync.plist",
+            // OTA boot health marker daemon
+            @"/Library/LaunchDaemons/org.unixnu.ota.markboot.plist",
         ]];
     });
     return [allowed containsObject:path];
@@ -1428,7 +1600,17 @@ static BOOL isAllowedUserlandMode(NSString *mode) {
 
 static BOOL isAllowedUserlandService(NSString *svc) {
     if (svc.length == 0) return YES;
-    return [svc isEqualToString:@"system/com.uke.rotationsync"];
+    static NSSet<NSString *> *allowedSvcs = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowedSvcs = [NSSet setWithArray:@[
+            @"system/com.uke.rotationsync",
+            @"system/com.x1e.aned",
+            @"system/org.unixnu.dynamic-island",
+            @"system/com.uke.sep-sync",
+        ]];
+    });
+    return [allowedSvcs containsObject:svc];
 }
 
 static BOOL isValidSha256Hex(NSString *s) {
@@ -1518,6 +1700,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSString *errMsg = nil;
         NSUInteger installedCount = 0;
         NSUInteger stagedCount = 0;
+        BOOL selfUpdated = NO;
 
         for (NSDictionary *item in items) {
             NSString *name = item[@"name"] ?: @"组件";
@@ -1528,6 +1711,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *svc = item[@"restart_service"] ?: @"";
             NSString *kind = item[@"kind"] ?: @"file";
             BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
+            BOOL isAppSelfUpdate = [kind isEqualToString:@"app_self_update"];
             BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
             if (!isBundleStage) {
@@ -1535,7 +1719,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
                     break;
                 }
-                if (!isAllowedUserlandMode(mode)) {
+                if (!isAppSelfUpdate && !isAllowedUserlandMode(mode)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
                     break;
                 }
@@ -1692,6 +1876,81 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 continue;
             }
 
+            if (isAppSelfUpdate) {
+                if (![dstPath isEqualToString:@"/Applications/UniXNU Updater.app"]) {
+                    errMsg = @"安全拦截：自更新目标路径非法";
+                    break;
+                }
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:@"updater_self.zip"];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:@"updater_self_un"];
+                if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
+                    errMsg = @"暂存更新器压缩包失败";
+                    break;
+                }
+                NSString *gotZipSha = [sha256OfFile(zipPath) lowercaseString] ?: @"";
+                if (![gotZipSha isEqualToString:wantSha]) {
+                    errMsg = @"安全拦截：UniXNU Updater 压缩包 SHA-256 校验不匹配";
+                    break;
+                }
+                if (!runUnzip(zipPath, unDir)) {
+                    errMsg = @"解压 UniXNU Updater 压缩包失败";
+                    break;
+                }
+                NSString *srcApp = findDirectoryRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"UniXNU Updater.app"];
+                });
+                if (!srcApp) {
+                    errMsg = @"安全拦截：压缩包中未找到 UniXNU Updater.app";
+                    break;
+                }
+                NSString *srcBin = [srcApp stringByAppendingPathComponent:@"Contents/MacOS/UniXNUUpdater"];
+                NSString *machoErr = nil;
+                if (!verifyArm64MachOHeader(srcBin, &machoErr)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：新版更新器二进制校验失败（%@）", machoErr ?: @"格式异常"];
+                    break;
+                }
+                if (!verifyAdHocCodeSignature(srcApp)) {
+                    errMsg = @"安全拦截：新版 UniXNU Updater.app 缺少有效代码签名";
+                    break;
+                }
+
+                NSString *tmpNew = @"/Applications/.UniXNU Updater.app.new";
+                NSString *tmpOld = @"/Applications/.UniXNU Updater.app.old";
+                char *rmNewArgs[] = { "-rf", (char *)tmpNew.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
+                char *dittoArgs[] = { (char *)srcApp.fileSystemRepresentation, (char *)tmpNew.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/ditto", dittoArgs) != errAuthorizationSuccess) {
+                    errMsg = @"拷贝新版 UniXNU Updater.app 失败";
+                    break;
+                }
+                char *rmOldArgs[] = { "-rf", (char *)tmpOld.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                BOOL hadOld = [[NSFileManager defaultManager] fileExistsAtPath:dstPath];
+                if (hadOld) {
+                    char *mvOldArgs[] = { (char *)dstPath.fileSystemRepresentation, (char *)tmpOld.fileSystemRepresentation, NULL };
+                    if (runRootBinary(auth, "/bin/mv", mvOldArgs) != errAuthorizationSuccess) {
+                        (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
+                        errMsg = @"备份旧版 UniXNU Updater.app 失败";
+                        break;
+                    }
+                }
+                char *mvNewArgs[] = { (char *)tmpNew.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/bin/mv", mvNewArgs) != errAuthorizationSuccess) {
+                    if (hadOld) {
+                        char *restoreArgs[] = { (char *)tmpOld.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/mv", restoreArgs);
+                    }
+                    errMsg = @"替换 UniXNU Updater.app 失败（已回滚旧版）";
+                    break;
+                }
+                if (hadOld) {
+                    (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                }
+                selfUpdated = YES;
+                installedCount++;
+                continue;
+            }
+
             NSString *tmpPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.bin", (unsigned long)installedCount]];
             if (![blob writeToFile:tmpPath options:NSDataWritingAtomic error:nil]) {
                 errMsg = [NSString stringWithFormat:@"暂存 %@ 失败", name];
@@ -1702,9 +1961,16 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
                 break;
             }
-            if ([mode isEqualToString:@"0755"] && !verifyAdHocCodeSignature(tmpPath)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
-                break;
+            if ([mode isEqualToString:@"0755"] && !fileStartsWithShebang(tmpPath)) {
+                NSString *machoErr = nil;
+                if (!verifyArm64MachOHeader(tmpPath, &machoErr)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 二进制格式校验失败（%@）", name, machoErr ?: @"格式异常"];
+                    break;
+                }
+                if (!verifyAdHocCodeSignature(tmpPath)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
+                    break;
+                }
             }
 
             // Direct argv[] execution (NO /bin/sh -c, zero shell injection surface!).
@@ -1740,9 +2006,20 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 self.userlandSubtitle.stringValue = errMsg;
             } else {
                 self.pendingUserlandUpdates = nil;
+                if (selfUpdated) self.updaterSelfUpdateItem = nil;
                 self.userlandInstallButton.enabled = NO;
                 self.userlandSubtitle.textColor = [NSColor systemGreenColor];
-                if (installedCount == 0 && stagedCount > 0) {
+                if (selfUpdated) {
+                    self.userlandInstallButton.title = @"重启中…";
+                    self.userlandSubtitle.stringValue = @"✓ UniXNU Updater 已更新，正在自动重新打开新版…";
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        NSTask *openTask = [[NSTask alloc] init];
+                        openTask.launchPath = @"/usr/bin/open";
+                        openTask.arguments = @[@"-n", @"/Applications/UniXNU Updater.app"];
+                        @try { [openTask launch]; } @catch (NSException *e) {}
+                        [NSApp terminate:nil];
+                    });
+                } else if (installedCount == 0 && stagedCount > 0) {
                     self.userlandInstallButton.title = @"已暂存";
                     self.userlandSubtitle.stringValue = @"✓ 已校验并暂存 NativeAdrenoMetalV2.bundle（需配套 gpuaddon + trustcache 打包）";
                     [self postNotification:@"UniXNU GPU 组件已暂存"
@@ -2239,11 +2516,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", up];
     NSString *relUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", up];
     NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", up];
+    NSString *selfRelUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", kUpdaterSelfRepo];
 
     dispatch_group_t grp = dispatch_group_create();
     __block NSString *jsonVer = nil, *jsonNotes = nil;
     __block NSString *relVer = nil, *relNotes = nil;
     __block NSString *upMainSha = nil;
+    __block NSDictionary *selfUpdateDict = nil;
 
     dispatch_group_enter(grp);
     NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
@@ -2299,7 +2578,67 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         dispatch_group_leave(grp);
     }] resume];
 
+    dispatch_group_enter(grp);
+    NSMutableURLRequest *r4 = [self githubRequest:selfRelUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r4 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]]) {
+                NSString *tag = [j[@"tag_name"] isKindOfClass:[NSString class]] ? j[@"tag_name"] : @"";
+                if (tag.length > 0 && compareSemVer(tag, appBundleVersionString()) == NSOrderedDescending) {
+                    NSArray *assets = [j[@"assets"] isKindOfClass:[NSArray class]] ? j[@"assets"] : nil;
+                    NSString *zipUrl = nil, *shaUrlAsset = nil;
+                    NSNumber *zipSize = @0;
+                    for (NSDictionary *a in assets) {
+                        NSString *an = [a[@"name"] lowercaseString] ?: @"";
+                        if ([an hasSuffix:@".zip"]) {
+                            zipUrl = a[@"browser_download_url"];
+                            zipSize = a[@"size"] ?: @0;
+                        } else if ([an hasSuffix:@".sha256"]) {
+                            shaUrlAsset = a[@"browser_download_url"];
+                        }
+                    }
+                    if (zipUrl.length > 0 && shaUrlAsset.length > 0) {
+                        dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
+                        __block NSString *shaHex = nil;
+                        NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
+                                                              cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                          timeoutInterval:10.0];
+                        [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                            NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                            if (!se && sd && shr.statusCode == 200) {
+                                NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                                shaHex = parseFirstSha256HexFromText(stxt);
+                            }
+                            dispatch_semaphore_signal(ssem);
+                        }] resume];
+                        dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                        if (isValidSha256Hex(shaHex)) {
+                            NSString *body = [j[@"body"] isKindOfClass:[NSString class]] && [j[@"body"] length] > 0
+                                ? j[@"body"] : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
+                            selfUpdateDict = @{
+                                @"id": @"unixnu-updater-self",
+                                @"name": @"UniXNU Updater",
+                                @"category": @"app",
+                                @"version": tag,
+                                @"kind": @"app_self_update",
+                                @"url": zipUrl,
+                                @"size_bytes": zipSize,
+                                @"sha256": shaHex,
+                                @"install_path": @"/Applications/UniXNU Updater.app",
+                                @"notes": body,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
+
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        self.updaterSelfUpdateItem = selfUpdateDict;
         NSString *ver = jsonVer.length > 0 ? jsonVer : (relVer ?: @"");
         NSString *notes = jsonNotes.length > 0 ? jsonNotes : (relNotes ?: @"");
         if (jsonNotes.length > 0 && relNotes.length > 0 && relVer.length > 0 &&

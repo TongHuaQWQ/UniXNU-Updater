@@ -74,6 +74,11 @@ static void resolveUserlandCategoryVisual(NSDictionary *item, BOOL multi, NSImag
             symName = @"arrow.down.app.fill";
             tint = [NSColor systemBlueColor];
             label = @"软件更新";
+        } else if ([cat isEqualToString:@"vulkan"] || [path containsString:@"libvulkan_"] || [path containsString:@"turnip"] ||
+                   [name containsString:@"turnip"] || [name containsString:@"vulkan"]) {
+            symName = @"flame.fill";
+            tint = [NSColor systemRedColor];
+            label = @"Vulkan / Turnip";
         } else if ([kind isEqualToString:@"bundle_stage"] || [cat isEqualToString:@"gpu"] || [name containsString:@"metal"] || [name containsString:@"gpu"]) {
             symName = @"cube.transparent.fill";
             tint = [NSColor systemPurpleColor];
@@ -1715,6 +1720,11 @@ static BOOL isAllowedUserlandInstallPath(NSString *path) {
             @"/usr/local/bin/uke-sep-tool",
             @"/usr/local/bin/uke-sep-enroll",
             @"/Library/LaunchDaemons/com.uke.sep-sync.plist",
+            // TurnipDarwinWSI & Turnip Vulkan ICD (pure userland .dylib + ICD JSON)
+            @"/usr/local/lib/libvulkan_uke_wsi.dylib",
+            @"/usr/local/lib/libvulkan_freedreno_16k.dylib",
+            @"/usr/local/share/vulkan/icd.d/uke_turnip_icd.json",
+            @"/usr/local/share/vulkan/icd.d/turnip_darwin_wsi_icd.json",
             // OTA boot health marker daemon
             @"/Library/LaunchDaemons/org.unixnu.ota.markboot.plist",
         ]];
@@ -2094,7 +2104,8 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
                 break;
             }
-            if ([mode isEqualToString:@"0755"] && !fileStartsWithShebang(tmpPath)) {
+            BOOL isDylib = [[dstPath lowercaseString] hasSuffix:@".dylib"];
+            if (isDylib || ([mode isEqualToString:@"0755"] && !fileStartsWithShebang(tmpPath))) {
                 NSString *machoErr = nil;
                 if (!verifyArm64MachOHeader(tmpPath, &machoErr)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：%@ 二进制格式校验失败（%@）", name, machoErr ?: @"格式异常"];
@@ -2105,6 +2116,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     break;
                 }
             }
+
+            // Ensure parent directory exists, then install via direct argv[] (zero shell injection).
+            NSString *dstDir = [dstPath stringByDeletingLastPathComponent];
+            char *mkdirArgs[] = { "-p", (char *)dstDir.fileSystemRepresentation, NULL };
+            (void)runRootBinary(auth, "/bin/mkdir", mkdirArgs);
 
             // Direct argv[] execution (NO /bin/sh -c, zero shell injection surface!).
             char *instArgs[] = {

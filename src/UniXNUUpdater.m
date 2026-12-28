@@ -8,6 +8,7 @@
 #import <Security/Authorization.h>
 #import <Security/AuthorizationTags.h>
 #import <Security/Security.h>
+#import <mach-o/loader.h>
 #import <stdatomic.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
@@ -526,6 +527,118 @@ static NSString *parseFirstSha256HexFromText(NSString *text) {
     return nil;
 }
 
+static BOOL verifyArm64MachOHeader(NSString *path, NSString **errOut) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) {
+        if (errOut) *errOut = @"无法读取 Mach-O 二进制";
+        return NO;
+    }
+    unsigned long long fileSize = [fh seekToEndOfFile];
+    [fh seekToFileOffset:0];
+    if (fileSize < sizeof(struct mach_header_64)) {
+        [fh closeFile];
+        if (errOut) *errOut = @"Mach-O 文件体积过小或已截断";
+        return NO;
+    }
+    NSData *hdrData = [fh readDataOfLength:sizeof(struct mach_header_64)];
+    if (hdrData.length < sizeof(struct mach_header_64)) {
+        [fh closeFile];
+        if (errOut) *errOut = @"读取 Mach-O 文件头失败";
+        return NO;
+    }
+    struct mach_header_64 mh;
+    memcpy(&mh, hdrData.bytes, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64) {
+        [fh closeFile];
+        if (errOut) *errOut = @"不是有效的 ARM64 64 位 Mach-O 二进制";
+        return NO;
+    }
+    if (mh.ncmds == 0 || mh.sizeofcmds == 0 ||
+        (unsigned long long)sizeof(struct mach_header_64) + (unsigned long long)mh.sizeofcmds > fileSize ||
+        mh.sizeofcmds > (4U * 1024U * 1024U)) {
+        [fh closeFile];
+        if (errOut) *errOut = @"Mach-O 加载命令区越界或异常";
+        return NO;
+    }
+    NSData *lcData = [fh readDataOfLength:mh.sizeofcmds];
+    [fh closeFile];
+    if (lcData.length < mh.sizeofcmds) {
+        if (errOut) *errOut = @"Mach-O 加载命令区读取截断";
+        return NO;
+    }
+    const uint8_t *p = (const uint8_t *)lcData.bytes;
+    uint32_t off = 0;
+    BOOL hasSegment = NO;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (off + sizeof(struct load_command) > mh.sizeofcmds) {
+            if (errOut) *errOut = @"Mach-O 加载命令截断";
+            return NO;
+        }
+        struct load_command lc;
+        memcpy(&lc, p + off, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || (lc.cmdsize & 3U) != 0 ||
+            off + lc.cmdsize > mh.sizeofcmds) {
+            if (errOut) *errOut = @"Mach-O 加载命令长度或对齐非法";
+            return NO;
+        }
+        if (lc.cmd == LC_SEGMENT_64) hasSegment = YES;
+        off += lc.cmdsize;
+    }
+    if (!hasSegment) {
+        if (errOut) *errOut = @"Mach-O 缺少有效 LC_SEGMENT_64 段";
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL verifyVendorBootImageHeader(NSString *path, NSString **errOut) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) {
+        if (errOut) *errOut = @"无法读取镜像文件";
+        return NO;
+    }
+    unsigned long long fileSize = [fh seekToEndOfFile];
+    [fh seekToFileOffset:0];
+    if (fileSize < (1024ULL * 1024ULL) || fileSize > (256ULL * 1024ULL * 1024ULL)) {
+        [fh closeFile];
+        if (errOut) *errOut = [NSString stringWithFormat:@"镜像体积异常 (%.2f MB)", (double)fileSize / 1048576.0];
+        return NO;
+    }
+    NSData *head = [fh readDataOfLength:512];
+    [fh closeFile];
+    if (head.length < 512) {
+        if (errOut) *errOut = @"读取镜像头部失败";
+        return NO;
+    }
+    const uint8_t *b = (const uint8_t *)head.bytes;
+    BOOL isVndrBoot = (memcmp(b, "VNDRBOOT", 8) == 0);
+    BOOL isAndroidBoot = (memcmp(b, "ANDROID!", 8) == 0);
+    BOOL isFatPayload = (b[510] == 0x55 && b[511] == 0xAA);
+    if (!isVndrBoot && !isAndroidBoot && !isFatPayload) {
+        if (errOut) *errOut = @"镜像文件头无效（非 VNDRBOOT / ANDROID! / FAT 载荷）";
+        return NO;
+    }
+    return YES;
+}
+
+static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *args) {
+    NSTask *t = [[NSTask alloc] init];
+    t.launchPath = launchPath;
+    t.arguments = args;
+    NSPipe *p = [NSPipe pipe];
+    t.standardOutput = p;
+    t.standardError = [NSPipe pipe];
+    @try {
+        [t launch];
+        NSData *d = [[p fileHandleForReading] readDataToEndOfFile];
+        [t waitUntilExit];
+        NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    } @catch (NSException *e) {
+        return @"";
+    }
+}
+
 @interface UniXNUUpdaterApp : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate, NSURLSessionTaskDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSStatusItem *statusItem;
@@ -628,6 +741,9 @@ static NSString *parseFirstSha256HexFromText(NSString *text) {
 
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"UniXNU 更新"];
+    NSMenuItem *diagItem = [appMenu addItemWithTitle:@"导出诊断报告…" action:@selector(exportDiagnostics:) keyEquivalent:@"d"];
+    diagItem.target = self;
+    [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"退出 UniXNU 更新" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -735,6 +851,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     [menu addItemWithTitle:@"打开 UniXNU 更新…" action:@selector(showWindow:) keyEquivalent:@""];
     [menu addItemWithTitle:@"立即检查更新" action:@selector(checkForUpdate:) keyEquivalent:@"r"];
     [menu addItemWithTitle:@"配置个人 GitHub 仓库…" action:@selector(openGitHubConfig:) keyEquivalent:@","];
+    [menu addItemWithTitle:@"导出诊断报告…" action:@selector(exportDiagnostics:) keyEquivalent:@"d"];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 UniXNU 更新器" action:@selector(terminate:) keyEquivalent:@"q"];
     for (NSMenuItem *item in menu.itemArray) {
@@ -746,6 +863,85 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 - (IBAction)showWindow:(id)sender {
     [NSApp activateIgnoringOtherApps:YES];
     [self.window makeKeyAndOrderFront:nil];
+}
+
+- (IBAction)exportDiagnostics:(id)sender {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.dateFormat = @"yyyyMMdd-HHmmss";
+        NSString *ts = [df stringFromDate:[NSDate date]];
+
+        NSMutableString *rep = [NSMutableString string];
+        [rep appendFormat:@"# UniXNU Updater 脱敏诊断报告 (%@)\n", ts];
+        [rep appendFormat:@"app_version: %@\n", appBundleVersionString()];
+        [rep appendFormat:@"channel: %@\n", [self isGitHubChannelSelected] ? @"github-actions" : @"local-lan"];
+        [rep appendFormat:@"upstream_repo: %@\n", kDefaultUpstreamRepo];
+        [rep appendFormat:@"user_repo: %@\n", [self ghUserRepo].length ? [self ghUserRepo] : @"<unset>"];
+        [rep appendFormat:@"pat_configured: %@\n", loadGitHubPAT().length > 0 ? @"yes (redacted)" : @"no"];
+        [rep appendFormat:@"ram_detected: %@ (%@)\n", detectedRamDisplayString(), detectedRamSku()];
+        [rep appendFormat:@"ram_sku_pref: %@\n", [[NSUserDefaults standardUserDefaults] stringForKey:@"ramSkuPreference"] ?: @"auto"];
+        [rep appendFormat:@"sw_vers: %@\n", [runQuickToolOutput(@"/usr/bin/sw_vers", @[]) stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]];
+        [rep appendFormat:@"uname: %@\n", runQuickToolOutput(@"/usr/bin/uname", @[@"-a"])];
+        NSString *slotSummary = otaSlotSummary(NULL, NULL, NULL, NULL);
+        [rep appendFormat:@"ota_slots: %@\n", slotSummary.length ? slotSummary : @"<unavailable>"];
+        [rep appendFormat:@"ota_flash_status: %@\n", otaFlashStatusRaw().length ? otaFlashStatusRaw() : @"<unavailable>"];
+        [rep appendFormat:@"kernel_ota_flash_supported: %@\n", kernelSupportsOtaFlash() ? @"yes" : @"no"];
+        [rep appendFormat:@"kernel_ota_slot_ctrl_supported: %@\n\n", kernelSupportsOtaSlotCtrl() ? @"yes" : @"no"];
+
+        [rep appendString:@"## Active GPU Bundle\n"];
+        NSString *sysMetal = activeSystemMetalV2ExecPath(nil);
+        if (sysMetal) {
+            [rep appendFormat:@"path: %@\n", sysMetal];
+            [rep appendFormat:@"sha256: %@\n\n", sha256OfFile(sysMetal) ?: @"<error>"];
+        } else {
+            [rep appendString:@"path: <not found>\n\n"];
+        }
+
+        [rep appendString:@"## Whitelisted Userland Components\n"];
+        for (NSString *p in @[@"/usr/local/bin/uke-rotationsync", @"/Library/LaunchDaemons/com.uke.rotationsync.plist"]) {
+            BOOL ex = [[NSFileManager defaultManager] fileExistsAtPath:p];
+            [rep appendFormat:@"- %@: %@\n", p, ex ? (sha256OfFile(p) ?: @"<unreadable>") : @"<absent>"];
+        }
+
+        [rep appendString:@"\n## Staged Artifacts (user-private 0700)\n"];
+        NSString *stageRoot = userStageDir();
+        NSArray<NSString *> *staged = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:stageRoot error:nil];
+        if (staged.count == 0) {
+            [rep appendString:@"(empty)\n"];
+        } else {
+            for (NSString *entry in staged) {
+                NSString *full = [stageRoot stringByAppendingPathComponent:entry];
+                BOOL isDir = NO;
+                [[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&isDir];
+                if (isDir) {
+                    NSString *exec = [full stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetalV2"];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:exec]) {
+                        [rep appendFormat:@"- %@/ (exec sha256=%@)\n", entry, sha256OfFile(exec) ?: @"<err>"];
+                    } else {
+                        [rep appendFormat:@"- %@/\n", entry];
+                    }
+                } else {
+                    [rep appendFormat:@"- %@ (sha256=%@)\n", entry, sha256OfFile(full) ?: @"<err>"];
+                }
+            }
+        }
+
+        NSString *desktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+        NSString *outPath = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"unixnu-updater-diag-%@.txt", ts]];
+        NSError *werr = nil;
+        BOOL ok = [rep writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:&werr];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) {
+                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outPath]]];
+                [self postNotification:@"UniXNU 诊断报告已导出"
+                                  body:[NSString stringWithFormat:@"已保存脱敏诊断报告到桌面：%@", [outPath lastPathComponent]]];
+            } else {
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"导出诊断报告失败：%@", werr.localizedDescription ?: @"写入错误"];
+            }
+        });
+    });
 }
 
 - (void)buildWindow {
@@ -1461,6 +1657,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
                 if (!verifyAdHocCodeSignature(srcBundle)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
+                    break;
+                }
+                NSString *machoErr = nil;
+                if (!verifyArm64MachOHeader(srcExec, &machoErr)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 二进制校验失败（%@）", name, machoErr ?: @"格式异常"];
                     break;
                 }
 
@@ -3382,6 +3583,18 @@ didFinishDownloadingToURL:(NSURL *)location {
         }
 
         NSString *actual = errMsg ? nil : sha256OfFile(imgPath);
+        if (!errMsg) {
+            NSString *hdrErr = nil;
+            if (extractedKernelOnly || isKernelMin) {
+                if (!verifyArm64MachOHeader(imgPath, &hdrErr)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：kernel.macho 结构校验失败（%@）", hdrErr ?: @"格式异常"];
+                }
+            } else {
+                if (!verifyVendorBootImageHeader(imgPath, &hdrErr)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：启动镜像结构校验失败（%@）", hdrErr ?: @"格式异常"];
+                }
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
             self.checkButton.enabled = YES;

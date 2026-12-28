@@ -30,7 +30,8 @@
 
 - **零 Shell 注入面**：提权安装用户态组件时直接通过 `argv[]` 调用 `/usr/bin/install` 与 `/bin/launchctl`，严禁调用 `/bin/sh -c`；
 - **精确路径与服务白名单**：仅允许预审核的精确目标路径、权限位（`0755`/`0644`）与服务名；
-- **强制完整性与签名校验**：强制要求 64 位 SHA-256 校验通过，可执行文件安装前强制通过 `codesign --verify --strict`；
+- **强制完整性、结构与签名校验**：强制要求 64 位 SHA-256 校验通过，可执行文件与 `.bundle` 安装/暂存前强制通过 `codesign --verify --strict` 及 ARM64 Mach-O / 启动镜像头部结构校验；
+- **脱敏一键诊断**：支持从菜单栏一键导出脱敏诊断报告（`⌘D`），自动收集系统版本、槽位状态、已加载 GPU 驱动与暂存文件哈希，绝不导出 PAT 或私钥；
 - **私有暂存目录防竞态**：使用用户独占 `0700` 缓存目录 + 随机 UUID 子目录，并拒绝向符号链接目标写入；
 - **云端传输隔离**：GitHub Actions 模式下仅允许 `https://` 下载。
 
@@ -41,6 +42,11 @@ chmod +x scripts/build-macos.sh
 ./scripts/build-macos.sh 0.3.5
 open "build/UniXNU Updater.app"
 ```
+
+## 致谢（Acknowledgements）
+
+- 感谢 [@zus12873](https://github.com/zus12873) 及其开源项目 [zus12873/UniXNU-Updater](https://github.com/zus12873/UniXNU-Updater) 在二进制头部前置结构校验、严格安全边界与一键脱敏诊断设计方面带来的宝贵启发。
+- 感谢 [UniXNU](https://github.com/UniXNU) 社区与所有贡献者。
 
 ## 开源协议
 

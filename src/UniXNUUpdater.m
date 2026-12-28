@@ -13,6 +13,8 @@
 #import <sys/stat.h>
 #import <sys/sysctl.h>
 
+#import "ed25519_verify.h"
+
 static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
 static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
 static NSString *const kUpdaterSelfRepo     = @"TongHuaQWQ/UniXNU-Updater";
@@ -149,12 +151,142 @@ static NSString *userStageDir(void) {
     return [base stringByAppendingPathComponent:@"org.unixnu.ota/staged"];
 }
 
-// ── Encrypted local PAT storage (device-bound AES-256-CBC, 0600; zero legacy Keychain popup) ──
+// ── Encrypted local storage (MinimalAppleSEP AppVault UXP3 -> AES-256-CBC+HMAC UXP2) ──
 
 static NSString *patStoragePath(void) {
     NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
     NSString *base = dirs.firstObject ?: NSHomeDirectory();
     return [[base stringByAppendingPathComponent:@"org.unixnu.ota"] stringByAppendingPathComponent:@"pat.enc"];
+}
+
+static NSString *ed25519PubKeyStoragePath(void) {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: NSHomeDirectory();
+    return [[base stringByAppendingPathComponent:@"org.unixnu.ota"] stringByAppendingPathComponent:@"ed25519_pub.enc"];
+}
+
+static void secureZeroBytes(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0;
+}
+
+/* MinimalAppleSEP IOUserClient ABI subset (matches MinimalAppleSEPAbi.h v2) */
+enum {
+    kUkeSepKeybagAppVault    = 4,
+    kUkeSepSelGetCaps        = 0,
+    kUkeSepSelSealBlob       = 5,
+    kUkeSepSelUnsealBlob     = 6,
+    kUkeSepCapAppVault       = 1u << 6,
+    kUkeSepAppVaultMaxLen    = 512u,
+    kUkeSepBlobHdrV2Size     = 60u,
+};
+
+typedef struct {
+    uint32_t abiVersion;
+    uint32_t mode;
+    uint32_t backendKind;
+    uint32_t capabilities;
+} UkeSepCapabilities;
+
+typedef struct {
+    int32_t  handle;
+    uint32_t dataLen;
+    uint8_t  data[kUkeSepAppVaultMaxLen + kUkeSepBlobHdrV2Size];
+} UkeSepBlobReq;
+
+static BOOL probeMinimalSepStatus(NSString **outBackend, NSString **outDiag, BOOL *outHasAppVault) {
+    if (outBackend) *outBackend = @"unavailable";
+    if (outDiag) *outDiag = @"";
+    if (outHasAppVault) *outHasAppVault = NO;
+
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MinimalAppleSEP"));
+    if (!svc) return NO;
+
+    CFTypeRef bRef = IORegistryEntryCreateCFProperty(svc, CFSTR("MinimalSEPBackend"), kCFAllocatorDefault, 0);
+    if (bRef && CFGetTypeID(bRef) == CFStringGetTypeID()) {
+        if (outBackend) *outBackend = (__bridge_transfer NSString *)bRef;
+        else CFRelease(bRef);
+    } else if (bRef) {
+        CFRelease(bRef);
+    }
+    CFTypeRef dRef = IORegistryEntryCreateCFProperty(svc, CFSTR("MinimalSEPQteeDiag"), kCFAllocatorDefault, 0);
+    if (dRef && CFGetTypeID(dRef) == CFStringGetTypeID()) {
+        if (outDiag) *outDiag = (__bridge_transfer NSString *)dRef;
+        else CFRelease(dRef);
+    } else if (dRef) {
+        CFRelease(dRef);
+    }
+
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) return YES;
+
+    UkeSepCapabilities caps;
+    memset(&caps, 0, sizeof(caps));
+    size_t outSz = sizeof(caps);
+    kr = IOConnectCallStructMethod(conn, kUkeSepSelGetCaps, NULL, 0, &caps, &outSz);
+    IOServiceClose(conn);
+    if (kr == KERN_SUCCESS && outSz >= sizeof(caps) &&
+        caps.mode >= 3u && (caps.capabilities & kUkeSepCapAppVault) != 0u) {
+        if (outHasAppVault) *outHasAppVault = YES;
+    }
+    return YES;
+}
+
+static NSData *minimalSepSealAppVault(NSData *plain) {
+    if (!plain || plain.length == 0 || plain.length > kUkeSepAppVaultMaxLen) return nil;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MinimalAppleSEP"));
+    if (!svc) return nil;
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) return nil;
+
+    UkeSepBlobReq req;
+    memset(&req, 0, sizeof(req));
+    req.handle = kUkeSepKeybagAppVault;
+    req.dataLen = (uint32_t)plain.length;
+    memcpy(req.data, plain.bytes, plain.length);
+
+    uint8_t outBuf[kUkeSepAppVaultMaxLen + kUkeSepBlobHdrV2Size];
+    size_t outSz = sizeof(outBuf);
+    kr = IOConnectCallStructMethod(conn, kUkeSepSelSealBlob, &req, 8u + plain.length, outBuf, &outSz);
+    secureZeroBytes(&req, sizeof(req));
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS || outSz != plain.length + kUkeSepBlobHdrV2Size) return nil;
+    return [NSData dataWithBytes:outBuf length:outSz];
+}
+
+static NSData *minimalSepUnsealAppVault(NSData *mse2) {
+    if (!mse2 || mse2.length <= kUkeSepBlobHdrV2Size ||
+        mse2.length > (kUkeSepAppVaultMaxLen + kUkeSepBlobHdrV2Size)) return nil;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MinimalAppleSEP"));
+    if (!svc) return nil;
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) return nil;
+
+    UkeSepBlobReq req;
+    memset(&req, 0, sizeof(req));
+    req.handle = kUkeSepKeybagAppVault;
+    req.dataLen = (uint32_t)mse2.length;
+    memcpy(req.data, mse2.bytes, mse2.length);
+
+    uint8_t outBuf[kUkeSepAppVaultMaxLen];
+    size_t outSz = sizeof(outBuf);
+    kr = IOConnectCallStructMethod(conn, kUkeSepSelUnsealBlob, &req, 8u + mse2.length, outBuf, &outSz);
+    secureZeroBytes(&req, sizeof(req));
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS || outSz == 0 || outSz > kUkeSepAppVaultMaxLen) {
+        secureZeroBytes(outBuf, sizeof(outBuf));
+        return nil;
+    }
+    NSData *res = [NSData dataWithBytes:outBuf length:outSz];
+    secureZeroBytes(outBuf, sizeof(outBuf));
+    return res;
 }
 
 static NSString *stableHardwareUUID(void) {
@@ -190,6 +322,126 @@ static void deriveDeviceKeyV2(unsigned char outEncKey[32], unsigned char outMacK
     CC_SHA256(macSeed.bytes, (CC_LONG)macSeed.length, outMacKey);
 }
 
+static NSData *sealLocalSecretData(NSData *plain) {
+    if (!plain || plain.length == 0) return nil;
+    // 1. Prefer MinimalAppleSEP hardware/UID-bound AppVault (UXP3)
+    NSData *sepSealed = minimalSepSealAppVault(plain);
+    if (sepSealed.length > 0) {
+        NSMutableData *out = [NSMutableData dataWithCapacity:4 + sepSealed.length];
+        [out appendBytes:"UXP3" length:4];
+        [out appendData:sepSealed];
+        return out;
+    }
+    // 2. Fallback: device-bound AES-256-CBC + random IV + HMAC-SHA256 (UXP2)
+    unsigned char encKey[32], macKey[32], iv[16];
+    deriveDeviceKeyV2(encKey, macKey);
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(iv), iv) != errSecSuccess) {
+        secureZeroBytes(encKey, sizeof(encKey));
+        secureZeroBytes(macKey, sizeof(macKey));
+        return nil;
+    }
+    NSMutableData *ct = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
+    size_t outLen = 0;
+    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 encKey, sizeof(encKey), iv, plain.bytes, plain.length,
+                                 ct.mutableBytes, ct.length, &outLen);
+    secureZeroBytes(encKey, sizeof(encKey));
+    if (st != kCCSuccess) {
+        secureZeroBytes(macKey, sizeof(macKey));
+        return nil;
+    }
+    ct.length = outLen;
+
+    unsigned char mac[32];
+    CCHmacContext hctx;
+    CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
+    CCHmacUpdate(&hctx, "UXP2", 4);
+    CCHmacUpdate(&hctx, iv, sizeof(iv));
+    CCHmacUpdate(&hctx, ct.bytes, ct.length);
+    CCHmacFinal(&hctx, mac);
+    secureZeroBytes(macKey, sizeof(macKey));
+
+    NSMutableData *blob = [NSMutableData dataWithCapacity:4 + sizeof(iv) + sizeof(mac) + ct.length];
+    [blob appendBytes:"UXP2" length:4];
+    [blob appendBytes:iv length:sizeof(iv)];
+    [blob appendBytes:mac length:sizeof(mac)];
+    [blob appendData:ct];
+    return blob;
+}
+
+static NSData *unsealLocalSecretData(NSData *enc, NSString **outFormat) {
+    if (outFormat) *outFormat = @"none";
+    if (enc.length == 0) return nil;
+
+    // v3 format: "UXP3" (4) || MinimalAppleSEP MSE2 blob
+    if (enc.length > 4 + kUkeSepBlobHdrV2Size && memcmp(enc.bytes, "UXP3", 4) == 0) {
+        if (outFormat) *outFormat = @"UXP3";
+        NSData *mse2 = [enc subdataWithRange:NSMakeRange(4, enc.length - 4)];
+        return minimalSepUnsealAppVault(mse2);
+    }
+
+    // v2 format: "UXP2" (4) || random IV (16) || HMAC-SHA256 (32) || ciphertext
+    if (enc.length > 52 && memcmp(enc.bytes, "UXP2", 4) == 0) {
+        if (outFormat) *outFormat = @"UXP2";
+        const unsigned char *bytes = (const unsigned char *)enc.bytes;
+        const unsigned char *iv = bytes + 4;
+        const unsigned char *mac = bytes + 20;
+        const unsigned char *ct = bytes + 52;
+        size_t ctLen = enc.length - 52;
+
+        unsigned char encKey[32], macKey[32], wantMac[32];
+        deriveDeviceKeyV2(encKey, macKey);
+
+        CCHmacContext hctx;
+        CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
+        CCHmacUpdate(&hctx, bytes, 20); // "UXP2" || iv
+        CCHmacUpdate(&hctx, ct, ctLen);
+        CCHmacFinal(&hctx, wantMac);
+        secureZeroBytes(macKey, sizeof(macKey));
+        if (timingsafe_bcmp(mac, wantMac, sizeof(wantMac)) != 0) {
+            secureZeroBytes(encKey, sizeof(encKey));
+            return nil;
+        }
+
+        NSMutableData *plain = [NSMutableData dataWithLength:ctLen + kCCBlockSizeAES128];
+        size_t outLen = 0;
+        CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                     encKey, sizeof(encKey), iv, ct, ctLen,
+                                     plain.mutableBytes, plain.length, &outLen);
+        secureZeroBytes(encKey, sizeof(encKey));
+        if (st != kCCSuccess) return nil;
+        plain.length = outLen;
+        return plain;
+    }
+
+    // Legacy v1 format fallback (seamless upgrade for existing users)
+    if (outFormat) *outFormat = @"UXP1-legacy";
+    unsigned char key[32], iv[16];
+    deriveLegacyDeviceKey(key, iv);
+    NSMutableData *plain = [NSMutableData dataWithLength:enc.length + kCCBlockSizeAES128];
+    size_t outLen = 0;
+    CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 key, sizeof(key), iv, enc.bytes, enc.length,
+                                 plain.mutableBytes, plain.length, &outLen);
+    secureZeroBytes(key, sizeof(key));
+    secureZeroBytes(iv, sizeof(iv));
+    if (st != kCCSuccess) return nil;
+    plain.length = outLen;
+    return plain;
+}
+
+static BOOL writeProtectedSecretFile(NSString *path, NSData *sealedBlob) {
+    if (!path.length || !sealedBlob.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0700}
+                        error:nil];
+    if (![sealedBlob writeToFile:path atomically:YES]) return NO;
+    [fm setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
+    return YES;
+}
+
 static NSString *loadGitHubPAT(void) {
     // 1. Try modern Data Protection Keychain silently (never touches legacy login.keychain-db)
     NSDictionary *query = @{
@@ -206,51 +458,10 @@ static NSString *loadGitHubPAT(void) {
         NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
-    // 2. Fallback: device-bound AES-256-CBC encrypted file (0600)
+    // 2. Local encrypted file (UXP3 via MinimalAppleSEP AppVault, or UXP2/v1 fallback)
     NSData *enc = [NSData dataWithContentsOfFile:patStoragePath()];
-    if (enc.length == 0) return @"";
-
-    // v2 format: "UXP2" (4) || random IV (16) || HMAC-SHA256 (32) || ciphertext
-    if (enc.length > 52 && memcmp(enc.bytes, "UXP2", 4) == 0) {
-        const unsigned char *bytes = (const unsigned char *)enc.bytes;
-        const unsigned char *iv = bytes + 4;
-        const unsigned char *mac = bytes + 20;
-        const unsigned char *ct = bytes + 52;
-        size_t ctLen = enc.length - 52;
-
-        unsigned char encKey[32], macKey[32], wantMac[32];
-        deriveDeviceKeyV2(encKey, macKey);
-
-        CCHmacContext hctx;
-        CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
-        CCHmacUpdate(&hctx, bytes, 20); // "UXP2" || iv
-        CCHmacUpdate(&hctx, ct, ctLen);
-        CCHmacFinal(&hctx, wantMac);
-        if (timingsafe_bcmp(mac, wantMac, sizeof(wantMac)) != 0) {
-            return @"";
-        }
-
-        NSMutableData *plain = [NSMutableData dataWithLength:ctLen + kCCBlockSizeAES128];
-        size_t outLen = 0;
-        CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                     encKey, sizeof(encKey), iv, ct, ctLen,
-                                     plain.mutableBytes, plain.length, &outLen);
-        if (st != kCCSuccess) return @"";
-        plain.length = outLen;
-        NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
-        return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-    }
-
-    // Legacy v1 format fallback (seamless upgrade for existing users)
-    unsigned char key[32], iv[16];
-    deriveLegacyDeviceKey(key, iv);
-    NSMutableData *plain = [NSMutableData dataWithLength:enc.length + kCCBlockSizeAES128];
-    size_t outLen = 0;
-    CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                 key, sizeof(key), iv, enc.bytes, enc.length,
-                                 plain.mutableBytes, plain.length, &outLen);
-    if (st != kCCSuccess) return @"";
-    plain.length = outLen;
+    NSData *plain = unsealLocalSecretData(enc, NULL);
+    if (!plain) return @"";
     NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 }
@@ -280,42 +491,104 @@ static BOOL saveGitHubPAT(NSString *pat) {
         return YES;
     }
 
-    // Fallback: device-bound AES-256-CBC + random IV + HMAC-SHA256 encrypted 0600 file
-    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-  withIntermediateDirectories:YES
-                   attributes:@{NSFilePosixPermissions: @0700}
-                        error:nil];
     NSData *plain = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
-    unsigned char encKey[32], macKey[32], iv[16];
-    deriveDeviceKeyV2(encKey, macKey);
-    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(iv), iv) != errSecSuccess) {
-        return NO;
+    NSData *sealed = sealLocalSecretData(plain);
+    return writeProtectedSecretFile(path, sealed);
+}
+
+// ── Ed25519 signature verification (trusted public key sealed in UXP3/UXP2) ──
+
+static NSData *decodeFixedHexOrB64(NSString *rawStr, NSString *prefix, NSUInteger wantLen) {
+    if (![rawStr isKindOfClass:[NSString class]]) return nil;
+    NSString *s = [rawStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) return nil;
+    if (prefix.length > 0 && [[s lowercaseString] hasPrefix:[prefix lowercaseString]]) {
+        NSString *b64 = [[s substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        return (d.length == wantLen) ? d : nil;
     }
-    NSMutableData *ct = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
-    size_t outLen = 0;
-    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                 encKey, sizeof(encKey), iv, plain.bytes, plain.length,
-                                 ct.mutableBytes, ct.length, &outLen);
-    if (st != kCCSuccess) return NO;
-    ct.length = outLen;
+    if (s.length == wantLen * 2) {
+        NSString *low = [s lowercaseString];
+        NSMutableData *out = [NSMutableData dataWithLength:wantLen];
+        uint8_t *dst = (uint8_t *)out.mutableBytes;
+        for (NSUInteger i = 0; i < wantLen; i++) {
+            unichar c1 = [low characterAtIndex:i * 2];
+            unichar c2 = [low characterAtIndex:i * 2 + 1];
+            int v1 = (c1 >= '0' && c1 <= '9') ? (c1 - '0') : ((c1 >= 'a' && c1 <= 'f') ? (c1 - 'a' + 10) : -1);
+            int v2 = (c2 >= '0' && c2 <= '9') ? (c2 - '0') : ((c2 >= 'a' && c2 <= 'f') ? (c2 - 'a' + 10) : -1);
+            if (v1 < 0 || v2 < 0) return nil;
+            dst[i] = (uint8_t)((v1 << 4) | v2);
+        }
+        return out;
+    }
+    return nil;
+}
 
-    unsigned char mac[32];
-    CCHmacContext hctx;
-    CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
-    CCHmacUpdate(&hctx, "UXP2", 4);
-    CCHmacUpdate(&hctx, iv, sizeof(iv));
-    CCHmacUpdate(&hctx, ct.bytes, ct.length);
-    CCHmacFinal(&hctx, mac);
+static NSString *loadTrustedEd25519PubKeyString(NSString **outStorageFmt) {
+    if (outStorageFmt) *outStorageFmt = @"none";
+    NSData *enc = [NSData dataWithContentsOfFile:ed25519PubKeyStoragePath()];
+    if (enc.length == 0) return @"";
+    NSData *plain = unsealLocalSecretData(enc, outStorageFmt);
+    if (!plain || plain.length == 0) return @"";
+    NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    return (decodeFixedHexOrB64(s, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN) != nil) ? s : @"";
+}
 
-    NSMutableData *blob = [NSMutableData dataWithCapacity:4 + sizeof(iv) + sizeof(mac) + ct.length];
-    [blob appendBytes:"UXP2" length:4];
-    [blob appendBytes:iv length:sizeof(iv)];
-    [blob appendBytes:mac length:sizeof(mac)];
-    [blob appendData:ct];
+static BOOL saveTrustedEd25519PubKeyString(NSString *pubStr) {
+    NSString *trimmed = [pubStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *path = ed25519PubKeyStoragePath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (trimmed.length == 0) {
+        [fm removeItemAtPath:path error:nil];
+        return YES;
+    }
+    NSData *pub32 = decodeFixedHexOrB64(trimmed, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN);
+    if (!pub32) return NO;
+    NSString *canonical = [@"uxed1:" stringByAppendingString:[pub32 base64EncodedStringWithOptions:0]];
+    NSData *plain = [canonical dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *sealed = sealLocalSecretData(plain);
+    return writeProtectedSecretFile(path, sealed);
+}
 
-    if (![blob writeToFile:path atomically:YES]) return NO;
-    [fm setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
+static BOOL loadTrustedEd25519PubKey32(uint8_t out32[UNIXNU_ED25519_PUBKEY_LEN], NSString **outStorageFmt) {
+    NSString *s = loadTrustedEd25519PubKeyString(outStorageFmt);
+    if (s.length == 0) return NO;
+    NSData *d = decodeFixedHexOrB64(s, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN);
+    if (d.length != UNIXNU_ED25519_PUBKEY_LEN) return NO;
+    memcpy(out32, d.bytes, UNIXNU_ED25519_PUBKEY_LEN);
     return YES;
+}
+
+static NSString *trustedEd25519PubKeyFingerprintShort(void) {
+    uint8_t pk[UNIXNU_ED25519_PUBKEY_LEN];
+    if (!loadTrustedEd25519PubKey32(pk, NULL)) return @"<unset>";
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(pk, sizeof(pk), digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:16];
+    for (int i = 0; i < 8; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+static BOOL verifyEd25519FileSignature(NSString *sha256Hex, NSString *sigText, const uint8_t pub32[UNIXNU_ED25519_PUBKEY_LEN]) {
+    if (!sha256Hex.length || !sigText.length || !pub32) return NO;
+    NSData *sig64 = decodeFixedHexOrB64(sigText, @"uxsig1:", UNIXNU_ED25519_SIG_LEN);
+    if (sig64.length != UNIXNU_ED25519_SIG_LEN) return NO;
+    NSString *msgStr = [NSString stringWithFormat:@"UX-ED25519-FILE-v1\n%@\n", [sha256Hex lowercaseString]];
+    NSData *msg = [msgStr dataUsingEncoding:NSASCIIStringEncoding];
+    if (!msg) return NO;
+    return unixnu_ed25519_verify((const uint8_t *)sig64.bytes, (const uint8_t *)msg.bytes, msg.length, pub32) == 1;
+}
+
+static BOOL verifyEd25519ManifestSignature(NSData *rawManifestData, NSString *sigText, const uint8_t pub32[UNIXNU_ED25519_PUBKEY_LEN]) {
+    if (!rawManifestData.length || !sigText.length || !pub32) return NO;
+    NSData *sig64 = decodeFixedHexOrB64(sigText, @"uxsig1:", UNIXNU_ED25519_SIG_LEN);
+    if (sig64.length != UNIXNU_ED25519_SIG_LEN) return NO;
+    static const char kDom[] = "UX-ED25519-MANIFEST-v1\n";
+    NSMutableData *msg = [NSMutableData dataWithCapacity:(sizeof(kDom) - 1) + rawManifestData.length];
+    [msg appendBytes:kDom length:(sizeof(kDom) - 1)];
+    [msg appendData:rawManifestData];
+    return unixnu_ed25519_verify((const uint8_t *)sig64.bytes, (const uint8_t *)msg.bytes, msg.length, pub32) == 1;
 }
 
 static NSString *patExpiryWarningString(BOOL *outExpired) {
@@ -515,6 +788,11 @@ static BOOL kernelSupportsOtaSlotCtrl(void) {
 static BOOL kernelSupportsOtaFlash(void) {
     size_t len = 0;
     return sysctlbyname("kern.unixnu_ota_status", NULL, &len, NULL, 0) == 0;
+}
+
+static BOOL kernelSupportsOtaDumpActive(void) {
+    size_t len = 0;
+    return sysctlbyname("kern.unixnu_ota_dump_active", NULL, &len, NULL, 0) == 0;
 }
 
 static NSString *sysctlString(const char *name) {
@@ -1107,6 +1385,19 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [rep appendFormat:@"upstream_repo: %@\n", kDefaultUpstreamRepo];
         [rep appendFormat:@"user_repo: %@\n", [self ghUserRepo].length ? [self ghUserRepo] : @"<unset>"];
         [rep appendFormat:@"pat_configured: %@\n", loadGitHubPAT().length > 0 ? @"yes (redacted)" : @"no"];
+        NSString *sepBackend = nil, *sepDiag = nil;
+        BOOL sepAppVault = NO;
+        BOOL sepPresent = probeMinimalSepStatus(&sepBackend, &sepDiag, &sepAppVault);
+        [rep appendFormat:@"minimal_sep_present: %@\n", sepPresent ? @"yes" : @"no"];
+        [rep appendFormat:@"minimal_sep_backend: %@\n", sepBackend ?: @"unavailable"];
+        [rep appendFormat:@"minimal_sep_app_vault: %@\n", sepAppVault ? @"yes (UXP3)" : @"no (UXP2 fallback)"];
+        if (sepDiag.length > 0) [rep appendFormat:@"minimal_sep_qtee_diag: %@\n", sepDiag];
+        NSString *edFmt = nil;
+        uint8_t edPk[UNIXNU_ED25519_PUBKEY_LEN];
+        BOOL edEnabled = loadTrustedEd25519PubKey32(edPk, &edFmt);
+        [rep appendFormat:@"ed25519_verify_policy: %@\n",
+         edEnabled ? [NSString stringWithFormat:@"enforced (fp=%@, storage=%@)", trustedEd25519PubKeyFingerprintShort(), edFmt ?: @"unknown"]
+                   : @"unconfigured (SHA-256 + codesign only)"];
         [rep appendFormat:@"ram_detected: %@ (%@)\n", detectedRamDisplayString(), detectedRamSku()];
         [rep appendFormat:@"ram_sku_pref: %@\n", [[NSUserDefaults standardUserDefaults] stringForKey:@"ramSkuPreference"] ?: @"auto"];
         [rep appendFormat:@"sw_vers: %@\n", [runQuickToolOutput(@"/usr/bin/sw_vers", @[]) stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]];
@@ -1115,7 +1406,8 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [rep appendFormat:@"ota_slots: %@\n", slotSummary.length ? slotSummary : @"<unavailable>"];
         [rep appendFormat:@"ota_flash_status: %@\n", otaFlashStatusRaw().length ? otaFlashStatusRaw() : @"<unavailable>"];
         [rep appendFormat:@"kernel_ota_flash_supported: %@\n", kernelSupportsOtaFlash() ? @"yes" : @"no"];
-        [rep appendFormat:@"kernel_ota_slot_ctrl_supported: %@\n\n", kernelSupportsOtaSlotCtrl() ? @"yes" : @"no"];
+        [rep appendFormat:@"kernel_ota_slot_ctrl_supported: %@\n", kernelSupportsOtaSlotCtrl() ? @"yes" : @"no"];
+        [rep appendFormat:@"kernel_ota_dump_active_supported: %@\n\n", kernelSupportsOtaDumpActive() ? @"yes" : @"no"];
 
         [rep appendString:@"## Active GPU Bundle\n"];
         NSString *sysMetal = activeSystemMetalV2ExecPath(nil);
@@ -1913,10 +2205,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     if (pipe) {
         char buf[256];
         while (fgets(buf, sizeof(buf), pipe) != NULL) {}
-        int rc = pclose(pipe);
-        if (est == errAuthorizationSuccess && rc != 0) {
-            return errAuthorizationInternal;
-        }
+        /* AuthorizationExecuteWithPrivileges returns a socketpair FILE*, NOT a popen() stream;
+           pclose() always returns -1 on it, so drain to EOF (waits for child exit) and fclose(). */
+        fclose(pipe);
     }
     return est;
 }
@@ -2169,6 +2460,14 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     errMsg = @"安全拦截：UniXNU Updater 压缩包 SHA-256 校验不匹配";
                     break;
                 }
+                uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+                if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                    NSString *itemSig = [item[@"ed25519_sig"] isKindOfClass:[NSString class]] ? item[@"ed25519_sig"] : @"";
+                    if (!verifyEd25519FileSignature(gotZipSha, itemSig, edPub)) {
+                        errMsg = @"安全拦截：UniXNU Updater 压缩包 Ed25519 签名缺失或验证失败";
+                        break;
+                    }
+                }
                 if (!runUnzip(zipPath, unDir)) {
                     errMsg = @"解压 UniXNU Updater 压缩包失败";
                     break;
@@ -2238,6 +2537,16 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             if (![gotSha isEqualToString:wantSha]) {
                 errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
                 break;
+            }
+            {
+                uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+                NSString *itemSig = [item[@"ed25519_sig"] isKindOfClass:[NSString class]] ? item[@"ed25519_sig"] : @"";
+                if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                    if (itemSig.length > 0 && !verifyEd25519FileSignature(gotSha, itemSig, edPub)) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ Ed25519 签名验证失败", name];
+                        break;
+                    }
+                }
             }
             BOOL isDylib = [[dstPath lowercaseString] hasSuffix:@".dylib"];
             if (isDylib || ([mode isEqualToString:@"0755"] && !fileStartsWithShebang(tmpPath))) {
@@ -2587,35 +2896,52 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 - (IBAction)openGitHubConfig:(id)sender {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"配置个人 GitHub Actions 更新源";
-    alert.informativeText = @"令牌将加密保存在本机（设备绑定 AES-256），不上传第三方。仓库可直接粘贴 GitHub 网址或 owner/repo；点击「?」可查看创建步骤并直达 GitHub。";
+    NSString *sepBackend = nil, *sepDiag = nil;
+    BOOL sepAppVault = NO;
+    probeMinimalSepStatus(&sepBackend, &sepDiag, &sepAppVault);
+    alert.informativeText = sepAppVault
+        ? [NSString stringWithFormat:@"令牌与 Ed25519 验签公钥由本地 MinimalAppleSEP (%@ · UXP3 硬件绑定) 密封，不上传第三方。", sepBackend]
+        : @"令牌与 Ed25519 验签公钥加密保存在本机（UXP2 设备绑定 AES-256），不上传第三方。";
 
-    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 404, 218)];
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 484, 316)];
+
+    NSTextField *lSep = [NSTextField labelWithString:@"本地安全密封:"];
+    lSep.frame = NSMakeRect(0, 290, 142, 18);
+    lSep.font = [NSFont systemFontOfSize:12.0];
+    NSString *sepText = sepAppVault
+        ? [NSString stringWithFormat:@"● MinimalAppleSEP (%@ · UXP3 硬件绑定)", sepBackend ?: @"qtee-rpmb"]
+        : @"○ UXP2 设备绑定（内核未启用 SEP AppVault）";
+    NSTextField *vSep = [NSTextField labelWithString:sepText];
+    vSep.frame = NSMakeRect(150, 290, 334, 18);
+    vSep.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    vSep.textColor = sepAppVault ? [NSColor systemGreenColor] : [NSColor secondaryLabelColor];
+    vSep.lineBreakMode = NSLineBreakByTruncatingTail;
 
     NSTextField *l1 = [NSTextField labelWithString:@"我的仓库 (owner/repo):"];
-    l1.frame = NSMakeRect(0, 192, 142, 18);
+    l1.frame = NSMakeRect(0, 258, 142, 18);
     l1.font = [NSFont systemFontOfSize:12.0];
-    NSTextField *fRepo = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 190, 258, 22)];
+    NSTextField *fRepo = [[NSTextField alloc] initWithFrame:NSMakeRect(150, 256, 334, 22)];
     fRepo.placeholderString = @"your-name/UniXNU-uke-macOS";
     fRepo.stringValue = [self ghUserRepo];
 
     NSTextField *l2 = [NSTextField labelWithString:@"上游更新源:"];
-    l2.frame = NSMakeRect(0, 160, 142, 18);
+    l2.frame = NSMakeRect(0, 224, 142, 18);
     l2.font = [NSFont systemFontOfSize:12.0];
-    NSTextField *fUp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 158, 258, 22)];
+    NSTextField *fUp = [[NSTextField alloc] initWithFrame:NSMakeRect(150, 222, 334, 22)];
     fUp.placeholderString = kDefaultUpstreamRepo;
     fUp.stringValue = [self ghUpstreamRepo];
 
     NSTextField *l3 = [NSTextField labelWithString:@"构建工作流:"];
-    l3.frame = NSMakeRect(0, 128, 142, 18);
+    l3.frame = NSMakeRect(0, 190, 142, 18);
     l3.font = [NSFont systemFontOfSize:12.0];
-    NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(146, 126, 258, 24)];
+    NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(150, 188, 334, 24)];
     [fWf addItemsWithObjectValues:@[@"build-kernel-min.yml", @"package.yml", @"build-kernel.yml"]];
     fWf.stringValue = [self ghWorkflowFile];
 
     NSTextField *lRam = [NSTextField labelWithString:@"内存规格 (RAM SKU):"];
-    lRam.frame = NSMakeRect(0, 94, 142, 18);
+    lRam.frame = NSMakeRect(0, 154, 142, 18);
     lRam.font = [NSFont systemFontOfSize:12.0];
-    NSPopUpButton *fRam = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(146, 91, 258, 24) pullsDown:NO];
+    NSPopUpButton *fRam = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(150, 151, 334, 24) pullsDown:NO];
     [fRam addItemsWithTitles:@[
         [NSString stringWithFormat:@"自动检测 (推荐 · %@)", detectedRamDisplayString()],
         @"8 GB",
@@ -2631,13 +2957,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }
 
     NSTextField *l4 = [NSTextField labelWithString:@"GitHub PAT (加密保存):"];
-    l4.frame = NSMakeRect(0, 60, 142, 18);
+    l4.frame = NSMakeRect(0, 118, 142, 18);
     l4.font = [NSFont systemFontOfSize:12.0];
-    NSSecureTextField *fPat = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(146, 58, 228, 22)];
+    NSSecureTextField *fPat = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(150, 116, 304, 22)];
     fPat.placeholderString = @"github_pat_... (支持 Command+V)";
     fPat.stringValue = loadGitHubPAT();
 
-    NSButton *helpBtn = [[NSButton alloc] initWithFrame:NSMakeRect(379, 56, 25, 25)];
+    NSButton *helpBtn = [[NSButton alloc] initWithFrame:NSMakeRect(459, 114, 25, 25)];
     helpBtn.bezelStyle = NSBezelStyleHelpButton;
     helpBtn.title = @"";
     helpBtn.toolTip = @"查看 GitHub PAT 创建步骤并跳转";
@@ -2645,34 +2971,54 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     helpBtn.action = @selector(showGitHubPATHelp:);
 
     NSTextField *l5 = [NSTextField labelWithString:@"PAT 到期提醒 (可选):"];
-    l5.frame = NSMakeRect(0, 26, 142, 18);
+    l5.frame = NSMakeRect(0, 82, 142, 18);
     l5.font = [NSFont systemFontOfSize:12.0];
-    NSTextField *fExp = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 24, 108, 22)];
+    NSTextField *fExp = [[NSTextField alloc] initWithFrame:NSMakeRect(150, 80, 158, 22)];
     fExp.placeholderString = @"YYYY-MM-DD";
     fExp.stringValue = [[NSUserDefaults standardUserDefaults] stringForKey:@"ghPatExpiryDate"] ?: @"";
     self.configExpiryField = fExp;
 
     NSButton *b30 = [NSButton buttonWithTitle:@"30天" target:self action:@selector(setQuickExpiryDays:)];
     b30.bezelStyle = NSBezelStyleRounded; b30.controlSize = NSControlSizeSmall; b30.tag = 30;
-    b30.frame = NSMakeRect(260, 24, 44, 21);
+    b30.frame = NSMakeRect(316, 80, 52, 21);
     NSButton *b90 = [NSButton buttonWithTitle:@"90天" target:self action:@selector(setQuickExpiryDays:)];
     b90.bezelStyle = NSBezelStyleRounded; b90.controlSize = NSControlSizeSmall; b90.tag = 90;
-    b90.frame = NSMakeRect(308, 24, 44, 21);
+    b90.frame = NSMakeRect(374, 80, 52, 21);
     NSButton *b365 = [NSButton buttonWithTitle:@"1年" target:self action:@selector(setQuickExpiryDays:)];
     b365.bezelStyle = NSBezelStyleRounded; b365.controlSize = NSControlSizeSmall; b365.tag = 365;
-    b365.frame = NSMakeRect(356, 24, 44, 21);
+    b365.frame = NSMakeRect(432, 80, 52, 21);
 
-    NSTextField *tip = [NSTextField labelWithString:@"填上你在 GitHub 选的过期日期，到期前 7 天会自动提醒续期。"];
-    tip.frame = NSMakeRect(146, 2, 258, 16);
+    NSTextField *lEd = [NSTextField labelWithString:@"Ed25519 验签公钥:"];
+    lEd.frame = NSMakeRect(0, 44, 142, 18);
+    lEd.font = [NSFont systemFontOfSize:12.0];
+    NSTextField *fEd = [[NSTextField alloc] initWithFrame:NSMakeRect(150, 42, 334, 22)];
+    fEd.placeholderString = @"uxed1:... (可选，留空不强制验签)";
+    fEd.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    fEd.stringValue = loadTrustedEd25519PubKeyString(NULL);
+
+    NSTextField *tip = [NSTextField labelWithString:@"填入发布者 Ed25519 公钥后，将强制校验 Release、ota-changelog.json 与 OTA 镜像的 .sig 签名（防篡改/防注入）。"];
+    tip.frame = NSMakeRect(0, 4, 484, 30);
     tip.font = [NSFont systemFontOfSize:10.5];
     tip.textColor = [NSColor secondaryLabelColor];
+    tip.maximumNumberOfLines = 2;
 
-    for (NSView *v in @[l1, fRepo, l2, fUp, l3, fWf, lRam, fRam, l4, fPat, helpBtn, l5, fExp, b30, b90, b365, tip]) [box addSubview:v];
+    for (NSView *v in @[lSep, vSep, l1, fRepo, l2, fUp, l3, fWf, lRam, fRam, l4, fPat, helpBtn, l5, fExp, b30, b90, b365, lEd, fEd, tip]) [box addSubview:v];
     alert.accessoryView = box;
     [alert addButtonWithTitle:@"保存"];
     [alert addButtonWithTitle:@"取消"];
 
     if ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSString *edInput = [fEd.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (edInput.length > 0 && !saveTrustedEd25519PubKeyString(edInput)) {
+            NSAlert *badEd = [[NSAlert alloc] init];
+            badEd.alertStyle = NSAlertStyleWarning;
+            badEd.messageText = @"Ed25519 公钥格式无效";
+            badEd.informativeText = @"请填入 uxed1:<base64> 或 64 位十六进制 Ed25519 公钥（其余配置仍将保存）。";
+            [badEd addButtonWithTitle:@"好"];
+            [badEd runModal];
+        } else if (edInput.length == 0) {
+            saveTrustedEd25519PubKeyString(@"");
+        }
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         [ud setObject:normalizeGitHubRepo(fRepo.stringValue) forKey:@"ghUserRepo"];
         [ud setObject:normalizeGitHubRepo(fUp.stringValue) forKey:@"ghUpstreamRepo"];
@@ -2837,11 +3183,32 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     [[[NSURLSession sharedSession] dataTaskWithRequest:r1 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
         if (!err && data && hr.statusCode == 200) {
+            BOOL changelogTrusted = YES;
+            uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+            if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                NSString *sigUrl = [rawUrl stringByAppendingString:@".sig"];
+                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
+                __block NSString *csig = nil;
+                NSURLRequest *csreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:10.0];
+                [[[NSURLSession sharedSession] dataTaskWithRequest:csreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                    if (!se && sd && shr.statusCode == 200) {
+                        csig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                    }
+                    dispatch_semaphore_signal(csem);
+                }] resume];
+                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                changelogTrusted = verifyEd25519ManifestSignature(data, csig, edPub);
+            }
             NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([j isKindOfClass:[NSDictionary class]]) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.upstreamChangelogJson = j;
-                });
+                if (changelogTrusted) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.upstreamChangelogJson = j;
+                    });
+                }
                 NSDictionary *latest = [j[@"latest"] isKindOfClass:[NSDictionary class]] ? j[@"latest"] : nil;
                 if ([latest isKindOfClass:[NSDictionary class]]) {
                     jsonVer = latest[@"version"];
@@ -2894,7 +3261,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSString *tag = [j[@"tag_name"] isKindOfClass:[NSString class]] ? j[@"tag_name"] : @"";
                 if (tag.length > 0 && compareSemVer(tag, appBundleVersionString()) == NSOrderedDescending) {
                     NSArray *assets = [j[@"assets"] isKindOfClass:[NSArray class]] ? j[@"assets"] : nil;
-                    NSString *zipUrl = nil, *shaUrlAsset = nil;
+                    NSString *zipUrl = nil, *shaUrlAsset = nil, *sigUrlAsset = nil;
                     NSNumber *zipSize = @0;
                     for (NSDictionary *a in assets) {
                         NSString *an = [a[@"name"] lowercaseString] ?: @"";
@@ -2903,6 +3270,8 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                             zipSize = a[@"size"] ?: @0;
                         } else if ([an hasSuffix:@".sha256"]) {
                             shaUrlAsset = a[@"browser_download_url"];
+                        } else if ([an hasSuffix:@".zip.sig"] || [an hasSuffix:@".sig"]) {
+                            sigUrlAsset = a[@"browser_download_url"];
                         }
                     }
                     if (zipUrl.length > 0 && shaUrlAsset.length > 0) {
@@ -2920,10 +3289,27 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                             dispatch_semaphore_signal(ssem);
                         }] resume];
                         dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+
+                        __block NSString *sigText = @"";
+                        if (sigUrlAsset.length > 0) {
+                            dispatch_semaphore_t gsem = dispatch_semaphore_create(0);
+                            NSURLRequest *greq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrlAsset]
+                                                                  cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                              timeoutInterval:10.0];
+                            [[[NSURLSession sharedSession] dataTaskWithRequest:greq completionHandler:^(NSData *gd, NSURLResponse *gr, NSError *ge) {
+                                NSHTTPURLResponse *ghr = (NSHTTPURLResponse *)gr;
+                                if (!ge && gd && ghr.statusCode == 200) {
+                                    NSString *gtxt = [[NSString alloc] initWithData:gd encoding:NSUTF8StringEncoding];
+                                    sigText = [gtxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+                                }
+                                dispatch_semaphore_signal(gsem);
+                            }] resume];
+                            dispatch_semaphore_wait(gsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                        }
                         if (isValidSha256Hex(shaHex)) {
                             NSString *body = [j[@"body"] isKindOfClass:[NSString class]] && [j[@"body"] length] > 0
                                 ? j[@"body"] : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
-                            selfUpdateDict = @{
+                            NSMutableDictionary *su = [@{
                                 @"id": @"unixnu-updater-self",
                                 @"name": @"UniXNU Updater",
                                 @"category": @"app",
@@ -2934,7 +3320,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                                 @"sha256": shaHex,
                                 @"install_path": @"/Applications/UniXNU Updater.app",
                                 @"notes": body,
-                            };
+                            } mutableCopy];
+                            if (sigText.length > 0) su[@"ed25519_sig"] = sigText;
+                            selfUpdateDict = su;
                         }
                     }
                 }
@@ -4178,6 +4566,8 @@ didFinishDownloadingToURL:(NSURL *)location {
 
         BOOL isKernelMin = [self.manifest[@"is_kernel_min"] boolValue];
         BOOL extractedKernelOnly = NO;
+        NSString *detachedSigText = [self.manifest[@"ed25519_sig"] isKindOfClass:[NSString class]]
+            ? self.manifest[@"ed25519_sig"] : @"";
         if (isZip) {
             NSString *unDir = [stageDir stringByAppendingPathComponent:@"unzipped"];
             if (!runUnzip(dest, unDir)) {
@@ -4189,8 +4579,13 @@ didFinishDownloadingToURL:(NSURL *)location {
                 if (mf) {
                     NSData *md = [NSData dataWithContentsOfFile:mf];
                     NSDictionary *mj = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
-                    if ([mj isKindOfClass:[NSDictionary class]] && [mj[@"sha256"] isKindOfClass:[NSString class]]) {
-                        expected = [mj[@"sha256"] lowercaseString];
+                    if ([mj isKindOfClass:[NSDictionary class]]) {
+                        if ([mj[@"sha256"] isKindOfClass:[NSString class]]) {
+                            expected = [mj[@"sha256"] lowercaseString];
+                        }
+                        if ([mj[@"ed25519_sig"] isKindOfClass:[NSString class]] && detachedSigText.length == 0) {
+                            detachedSigText = mj[@"ed25519_sig"];
+                        }
                     }
                 }
                 NSString *foundImg = findFileRecursive(unDir, ^BOOL(NSString *n) {
@@ -4218,6 +4613,16 @@ didFinishDownloadingToURL:(NSURL *)location {
                         foundImg = foundKernel;
                     }
                 }
+                if (foundImg && detachedSigText.length == 0) {
+                    NSString *wantSigName = [[foundImg lastPathComponent] stringByAppendingString:@".sig"];
+                    NSString *sigFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                        return [n isEqualToString:wantSigName];
+                    });
+                    if (sigFile) {
+                        NSString *st = [NSString stringWithContentsOfFile:sigFile encoding:NSUTF8StringEncoding error:nil];
+                        detachedSigText = [st stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+                    }
+                }
                 if (!foundImg) {
                     errMsg = isKernelMin
                         ? @"Artifact 中未找到 kernel.macho（构建可能未完成预链接）"
@@ -4234,6 +4639,15 @@ didFinishDownloadingToURL:(NSURL *)location {
         }
 
         NSString *actual = errMsg ? nil : sha256OfFile(imgPath);
+        if (!errMsg) {
+            uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+            if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                if (!verifyEd25519FileSignature(actual, detachedSigText, edPub)) {
+                    [fm removeItemAtPath:imgPath error:nil];
+                    errMsg = @"安全拦截：OTA 镜像/内核 Ed25519 签名缺失或验证失败";
+                }
+            }
+        }
         if (!errMsg) {
             NSString *hdrErr = nil;
             if (extractedKernelOnly || isKernelMin) {
@@ -4270,6 +4684,11 @@ didFinishDownloadingToURL:(NSURL *)location {
                 return;
             }
             if (extractedKernelOnly || isKernelMin) {
+                if (self.dryRunSwitch.state == NSControlStateValueOff &&
+                    kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() && self.authRef) {
+                    [self repackActiveVendorBootWithKernelPath:imgPath];
+                    return;
+                }
                 [self releaseAuthRef];
                 self.progressBar.doubleValue = 100.0;
                 self.updateButton.title = @"已暂存";
@@ -4293,6 +4712,178 @@ didFinishDownloadingToURL:(NSURL *)location {
                 return;
             }
             [self flashInactiveSlotWithPath:imgPath sha256:actual];
+        });
+    });
+}
+
+- (void)repackActiveVendorBootWithKernelPath:(NSString *)kernelPath {
+    AuthorizationRef auth = self.authRef;
+    if (!auth || !kernelPath.length) return;
+    self.busy = YES;
+    self.updateButton.enabled = NO;
+    self.updateButton.title = @"封装中…";
+    self.checkButton.enabled = NO;
+    self.cloudBuildButton.enabled = NO;
+    self.progressBar.hidden = NO;
+    self.progressBar.indeterminate = YES;
+    [self.progressBar startAnimation:nil];
+    self.progressLabel.textColor = [NSColor systemOrangeColor];
+    self.progressLabel.stringValue = @"正在从当前活动槽读取 vendor_boot 并就地替换 kernel.macho…";
+    [self updateMenuBarSymbol:@"shippingbox" text:@"" detail:@"状态：就地封装 vendor_boot 镜像…"];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *stageRoot = userStageDir();
+        NSString *workDir = [stageRoot stringByAppendingPathComponent:
+                             [NSString stringWithFormat:@"repack-%@", [[NSUUID UUID] UUIDString]]];
+        [fm createDirectoryAtPath:workDir
+      withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions: @(0700)}
+                            error:nil];
+        NSString *activeVb = [workDir stringByAppendingPathComponent:@"active_vendor_boot.img"];
+        NSString *repackedVb = [stageRoot stringByAppendingPathComponent:@"vendor_boot_repacked.img"];
+        [fm removeItemAtPath:repackedVb error:nil];
+
+        NSString *errMsg = nil;
+        NSString *dumpArg = [NSString stringWithFormat:@"kern.unixnu_ota_dump_active=vendor_boot:%@", activeVb];
+        char *dumpArgs[] = { "-w", (char *)dumpArg.UTF8String, NULL };
+        OSStatus dst = runRootBinary(auth, "/usr/sbin/sysctl", dumpArgs);
+        struct stat vbSt;
+        if (dst != errAuthorizationSuccess ||
+            stat(activeVb.fileSystemRepresentation, &vbSt) != 0 ||
+            vbSt.st_size < (off_t)(16 * 1024 * 1024)) {
+            errMsg = [NSString stringWithFormat:@"读取当前活动槽 vendor_boot 失败 (err=%d, size=%lld)",
+                      (int)dst, (stat(activeVb.fileSystemRepresentation, &vbSt) == 0 ? (long long)vbSt.st_size : -1LL)];
+        }
+        if (!errMsg) {
+            char *chmodArgs[] = { "0644", (char *)activeVb.fileSystemRepresentation, NULL };
+            (void)runRootBinary(auth, "/bin/chmod", chmodArgs);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.progressLabel.stringValue = @"正在补齐 FIPS HMAC、LZMA 压缩并替换 payload 内的内核…";
+            });
+
+            static NSString *const kRepackPy =
+                @"import hashlib,hmac,lzma,os,shutil,struct,subprocess,sys,tempfile\n"
+                @"vb_in,k_in,vb_out=sys.argv[1],sys.argv[2],sys.argv[3]\n"
+                @"with open(vb_in,'rb') as f: hdr=f.read(4096)\n"
+                @"magic,ver,ps,_,_,vram_sz=struct.unpack_from('<8sIIIII',hdr,0)\n"
+                @"if magic!=b'VNDRBOOT' or ver!=4 or ps!=4096 or vram_sz<16777216:\n"
+                @"  raise SystemExit('invalid active VNDRBOOT header')\n"
+                @"hdr_sz=struct.unpack_from('<I',hdr,2096)[0]\n"
+                @"ram_off=((hdr_sz+ps-1)//ps)*ps\n"
+                @"kdata=bytearray(open(k_in,'rb').read())\n"
+                @"mg,cpu,sub,kind=struct.unpack_from('<4I',kdata,0)\n"
+                @"khdr=0\n"
+                @"if mg==0xfeedfacf and kind==12:\n"
+                @"  off=32\n"
+                @"  for _ in range(struct.unpack_from('<I',kdata,16)[0]):\n"
+                @"    c,l=struct.unpack_from('<II',kdata,off)\n"
+                @"    if c==0x80000035:\n"
+                @"      no=struct.unpack_from('<I',kdata,off+24)[0]\n"
+                @"      if kdata[off+no:kdata.index(b'\\0',off+no)]==b'com.apple.kernel':\n"
+                @"        khdr=struct.unpack_from('<Q',kdata,off+16)[0]; break\n"
+                @"    off+=l\n"
+                @"if khdr:\n"
+                @"  off=khdr+32; code=None; integ=None\n"
+                @"  for _ in range(struct.unpack_from('<I',kdata,khdr+16)[0]):\n"
+                @"    c,l=struct.unpack_from('<II',kdata,off)\n"
+                @"    if c==0x19:\n"
+                @"      for i in range(struct.unpack_from('<I',kdata,off+64)[0]):\n"
+                @"        s=off+72+i*80\n"
+                @"        sn,sgn,addr,ssz,pos=struct.unpack_from('<16s16sQQI',kdata,s)\n"
+                @"        sn,sgn=sn.rstrip(b'\\0'),sgn.rstrip(b'\\0')\n"
+                @"        if sn==b'__text' and sgn in (b'__TEXT',b'__TEXT_EXEC') and code is None: code=(pos,ssz)\n"
+                @"        if sn==b'__fips_hmacs' and ssz==32: integ=pos\n"
+                @"    off+=l\n"
+                @"  if code and integ:\n"
+                @"    kdata[integ:integ+32]=hmac.digest(b'\\0',kdata[code[0]:code[0]+code[1]],'sha256')\n"
+                @"blob=bytearray(lzma.compress(bytes(kdata),format=lzma.FORMAT_ALONE,preset=6))\n"
+                @"blob[5:13]=struct.pack('<Q',len(kdata))\n"
+                @"td=tempfile.mkdtemp(prefix='uxrepack-')\n"
+                @"mnt=os.path.join(td,'mnt'); pimg=os.path.join(td,'payload.img')\n"
+                @"os.mkdir(mnt); attached=False\n"
+                @"try:\n"
+                @"  with open(vb_in,'rb') as fi, open(pimg,'wb') as fo:\n"
+                @"    fi.seek(ram_off); rem=vram_sz\n"
+                @"    while rem>0:\n"
+                @"      b=fi.read(min(1048576,rem)); fo.write(b); rem-=len(b)\n"
+                @"  subprocess.run(['/usr/bin/hdiutil','attach','-imagekey','diskimage-class=CRawDiskImage','-nobrowse','-mountpoint',mnt,pimg],check=True,stdout=subprocess.DEVNULL)\n"
+                @"  attached=True\n"
+                @"  pl=os.path.join(mnt,'EFI','UniXNU','Payloads')\n"
+                @"  if not os.path.isdir(pl): raise SystemExit('EFI/UniXNU/Payloads missing in active payload')\n"
+                @"  raw_k=os.path.join(pl,'kernel.macho')\n"
+                @"  if os.path.exists(raw_k): os.remove(raw_k)\n"
+                @"  with open(os.path.join(pl,'kernel.macho.lzma'),'wb') as fk: fk.write(blob)\n"
+                @"  subprocess.run(['/bin/sync'],check=False)\n"
+                @"  subprocess.run(['/usr/bin/hdiutil','detach',mnt],check=True,stdout=subprocess.DEVNULL)\n"
+                @"  attached=False\n"
+                @"  shutil.copyfile(vb_in,vb_out)\n"
+                @"  with open(vb_out,'r+b') as fo, open(pimg,'rb') as fi:\n"
+                @"    fo.seek(ram_off); rem=vram_sz\n"
+                @"    while rem>0:\n"
+                @"      b=fi.read(min(1048576,rem)); fo.write(b); rem-=len(b)\n"
+                @"finally:\n"
+                @"  if attached: subprocess.run(['/usr/bin/hdiutil','detach','-force',mnt],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                @"  shutil.rmtree(td,ignore_errors=True)\n";
+
+            NSTask *py = [[NSTask alloc] init];
+            py.launchPath = @"/usr/bin/python3";
+            py.arguments = @[@"-c", kRepackPy, activeVb, kernelPath, repackedVb];
+            NSPipe *errPipe = [NSPipe pipe];
+            py.standardError = errPipe;
+            py.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            @try {
+                [py launch];
+                [py waitUntilExit];
+                if (py.terminationStatus != 0) {
+                    NSData *ed = [[errPipe fileHandleForReading] readDataToEndOfFile];
+                    NSString *es = [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding];
+                    es = [es stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (es.length > 160) es = [es substringFromIndex:es.length - 160];
+                    errMsg = [NSString stringWithFormat:@"就地封装 vendor_boot 失败：%@", es.length ? es : @"python3/hdiutil 返回非零"];
+                }
+            } @catch (NSException *ex) {
+                errMsg = [NSString stringWithFormat:@"启动 python3 封装失败：%@", ex.reason ?: @"异常"];
+            }
+        }
+
+        [fm removeItemAtPath:workDir error:nil];
+
+        NSString *repackedSha = nil;
+        if (!errMsg) {
+            NSString *hdrErr = nil;
+            if (!verifyVendorBootImageHeader(repackedVb, &hdrErr)) {
+                [fm removeItemAtPath:repackedVb error:nil];
+                errMsg = [NSString stringWithFormat:@"安全拦截：就地封装后的 vendor_boot 结构校验失败（%@）", hdrErr ?: @"格式异常"];
+            } else {
+                repackedSha = [sha256OfFile(repackedVb) lowercaseString];
+                if (!isValidSha256Hex(repackedSha)) {
+                    errMsg = @"计算封装后 vendor_boot SHA-256 失败";
+                }
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.progressBar stopAnimation:nil];
+            self.progressBar.indeterminate = NO;
+            if (errMsg) {
+                self.busy = NO;
+                self.checkButton.enabled = YES;
+                self.cloudBuildButton.enabled = YES;
+                [self releaseAuthRef];
+                self.updateButton.enabled = YES;
+                self.updateButton.title = @"重试";
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = errMsg;
+                [self updateMenuBarBadge:@"" detail:@"状态：就地封装失败"];
+                return;
+            }
+            NSMutableDictionary *m = [self.manifest mutableCopy] ?: [NSMutableDictionary dictionary];
+            m[@"partition"] = @"vendor_boot";
+            m[@"filename"] = @"vendor_boot_repacked.img";
+            self.manifest = m;
+            [self flashInactiveSlotWithPath:repackedVb sha256:repackedSha];
         });
     });
 }

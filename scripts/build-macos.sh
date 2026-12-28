@@ -11,12 +11,14 @@ BIN="$APP/Contents/MacOS/UniXNUUpdater"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-echo "== Compiling UniXNU Updater v$VERSION (arm64e/arm64) =="
+echo "== Compiling UniXNU Updater v$VERSION (arm64) =="
 clang \
   -arch arm64 \
   -mmacosx-version-min=15.0 \
-  -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter \
+  -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+  -I"$ROOT/src" \
   "$ROOT/src/UniXNUUpdater.m" \
+  "$ROOT/src/ed25519_verify.c" \
   -framework Cocoa \
   -framework Foundation \
   -framework IOKit \

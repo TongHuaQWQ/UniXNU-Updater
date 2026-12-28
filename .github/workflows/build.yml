@@ -27,11 +27,21 @@ jobs:
           ./scripts/build-macos.sh "$VERSION" "${GITHUB_RUN_NUMBER:-1}"
 
       - name: Package zip and SHA-256
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "build/UniXNU Updater.app" "dist/UniXNU-Updater-macos-arm64.zip"
           (cd dist && shasum -a 256 UniXNU-Updater-macos-arm64.zip > UniXNU-Updater-macos-arm64.zip.sha256)
           cat dist/UniXNU-Updater-macos-arm64.zip.sha256
+          if [ -n "${OTA_SIGNING_KEY:-}" ]; then
+            python3 -c 'import cryptography' 2>/dev/null || python3 -m pip install --quiet cryptography
+            python3 scripts/sign-ota.py sign-file \
+              --key-env OTA_SIGNING_KEY \
+              --in dist/UniXNU-Updater-macos-arm64.zip \
+              --out dist/UniXNU-Updater-macos-arm64.zip.sig
+            cat dist/UniXNU-Updater-macos-arm64.zip.sig
+          fi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -58,15 +68,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          ASSETS=(
+            dist/UniXNU-Updater-macos-arm64.zip
+            dist/UniXNU-Updater-macos-arm64.zip.sha256
+          )
+          if [ -f dist/UniXNU-Updater-macos-arm64.zip.sig ]; then
+            ASSETS+=(dist/UniXNU-Updater-macos-arm64.zip.sig)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/UniXNU-Updater-macos-arm64.zip \
-              dist/UniXNU-Updater-macos-arm64.zip.sha256 \
-              --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" \
-              dist/UniXNU-Updater-macos-arm64.zip \
-              dist/UniXNU-Updater-macos-arm64.zip.sha256 \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "UniXNU Updater ${TAG}" \
               --generate-notes
           fi

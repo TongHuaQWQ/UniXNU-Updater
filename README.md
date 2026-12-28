@@ -9,7 +9,8 @@
 ## 核心特性
 
 - **零公开二进制分发（个人 Fork 云构建模式）**：
-  - 只需配置你自己的设备仓库 Fork 与 Fine-Grained PAT（优先 Data Protection Keychain，回退本地 `IOPlatformUUID` 绑定 AES-256-CBC + 随机 IV + HMAC-SHA256 加密保存，不上传任何第三方）；
+  - 只需配置你自己的设备仓库 Fork 与 Fine-Grained PAT（优先 Data Protection Keychain，其次调用本地 `MinimalAppleSEP` AppVault `UXP3` 按 UID 硬件绑定密封，未启用 `sep=3` 时回退 `UXP2` AES-256-CBC + 随机 IV + HMAC-SHA256，不上传任何第三方）；
+  - **Ed25519 供应链签名校验（零外部依赖 RFC 8032）**：支持在设置中配置受信任的 Ed25519 公钥（`uxed1:...`，同样由 `UXP3`/`UXP2` 密封防本地篡改）并可选开启「强制签名」模式；自动校验官方自更新 `.zip.sig`、上游 `ota-changelog.json.sig`、`userland_updates` 单项签名与 OTA 产物 `.sig`，签发脚本见 `scripts/sign-ota.py`；
   - 自动识别 `8 GB / 12 GB` 内存规格并透传 `ram_sku` 至云端构建；
   - 自动检测上游仓库最新提交（`commits/main`）、`ota-changelog.json` 与最新 Release 说明；
   - 一键同步上游（`merge-upstream`）并触发个人仓库 GitHub Actions 云端构建，实时展示步骤级构建进度、编译机排队状态与失败步骤诊断；

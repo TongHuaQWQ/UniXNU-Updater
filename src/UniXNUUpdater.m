@@ -30,8 +30,22 @@ static NSComparisonResult compareSemVer(NSString *a, NSString *b) {
     NSString *sb = [[b ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     if ([sa hasPrefix:@"v"]) sa = [sa substringFromIndex:1];
     if ([sb hasPrefix:@"v"]) sb = [sb substringFromIndex:1];
-    NSArray<NSString *> *pa = [sa componentsSeparatedByString:@"."];
-    NSArray<NSString *> *pb = [sb componentsSeparatedByString:@"."];
+
+    NSString *coreA = sa, *preA = @"";
+    NSRange dashA = [sa rangeOfString:@"-"];
+    if (dashA.location != NSNotFound) {
+        coreA = [sa substringToIndex:dashA.location];
+        preA = [sa substringFromIndex:dashA.location + 1];
+    }
+    NSString *coreB = sb, *preB = @"";
+    NSRange dashB = [sb rangeOfString:@"-"];
+    if (dashB.location != NSNotFound) {
+        coreB = [sb substringToIndex:dashB.location];
+        preB = [sb substringFromIndex:dashB.location + 1];
+    }
+
+    NSArray<NSString *> *pa = [coreA componentsSeparatedByString:@"."];
+    NSArray<NSString *> *pb = [coreB componentsSeparatedByString:@"."];
     NSUInteger n = MAX(pa.count, pb.count);
     for (NSUInteger i = 0; i < n; i++) {
         NSInteger va = (i < pa.count) ? [pa[i] integerValue] : 0;
@@ -39,7 +53,10 @@ static NSComparisonResult compareSemVer(NSString *a, NSString *b) {
         if (va < vb) return NSOrderedAscending;
         if (va > vb) return NSOrderedDescending;
     }
-    return NSOrderedSame;
+    if (preA.length == 0 && preB.length == 0) return NSOrderedSame;
+    if (preA.length == 0) return NSOrderedDescending; // release > prerelease
+    if (preB.length == 0) return NSOrderedAscending;
+    return [preA compare:preB];
 }
 
 static BOOL fileStartsWithShebang(NSString *path) {
@@ -571,20 +588,102 @@ static NSBox *makeSoftSep(NSRect frame) {
     return s;
 }
 
+static BOOL isSafeRelativeZipEntry(NSString *entry) {
+    if (entry.length == 0) return NO;
+    if ([entry hasPrefix:@"/"] || [entry containsString:@"\\"]) return NO;
+    for (NSString *comp in [entry componentsSeparatedByString:@"/"]) {
+        if ([comp isEqualToString:@".."]) return NO;
+    }
+    return YES;
+}
+
 static BOOL runUnzip(NSString *zipPath, NSString *destDir) {
     NSFileManager *fm = [NSFileManager defaultManager];
+    struct stat zst;
+    if (lstat(zipPath.fileSystemRepresentation, &zst) != 0 || !S_ISREG(zst.st_mode)) {
+        return NO;
+    }
+
+    // 1. Pre-flight Zip Slip check: inspect member paths before extracting
+    NSTask *listTask = [[NSTask alloc] init];
+    listTask.launchPath = @"/usr/bin/unzip";
+    listTask.arguments = @[@"-Z1", zipPath];
+    NSPipe *listPipe = [NSPipe pipe];
+    listTask.standardOutput = listPipe;
+    listTask.standardError = [NSPipe pipe];
+    @try {
+        [listTask launch];
+        NSData *listData = [[listPipe fileHandleForReading] readDataToEndOfFile];
+        [listTask waitUntilExit];
+        if (listTask.terminationStatus != 0 || listData.length == 0) return NO;
+        NSString *listStr = [[NSString alloc] initWithData:listData encoding:NSUTF8StringEncoding];
+        if (!listStr) return NO;
+        NSUInteger entryCount = 0;
+        for (NSString *rawLine in [listStr componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            if (rawLine.length == 0) continue;
+            if (!isSafeRelativeZipEntry(rawLine)) return NO;
+            entryCount++;
+        }
+        if (entryCount == 0) return NO;
+    } @catch (NSException *e) {
+        return NO;
+    }
+
+    // 2. Pre-flight symlink check via zipinfo mode column
+    NSTask *infoTask = [[NSTask alloc] init];
+    infoTask.launchPath = @"/usr/bin/unzip";
+    infoTask.arguments = @[@"-Z", zipPath];
+    NSPipe *infoPipe = [NSPipe pipe];
+    infoTask.standardOutput = infoPipe;
+    infoTask.standardError = [NSPipe pipe];
+    @try {
+        [infoTask launch];
+        NSData *infoData = [[infoPipe fileHandleForReading] readDataToEndOfFile];
+        [infoTask waitUntilExit];
+        if (infoTask.terminationStatus != 0) return NO;
+        NSString *infoStr = [[NSString alloc] initWithData:infoData encoding:NSUTF8StringEncoding] ?: @"";
+        for (NSString *line in [infoStr componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            if (line.length >= 10 && [line characterAtIndex:0] == 'l') {
+                return NO; // Reject symlink entries inside archive
+            }
+        }
+    } @catch (NSException *e) {
+        return NO;
+    }
+
     [fm removeItemAtPath:destDir error:nil];
-    [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm createDirectoryAtPath:destDir
+       withIntermediateDirectories:YES
+                        attributes:@{NSFilePosixPermissions: @(0700)}
+                             error:nil]) {
+        return NO;
+    }
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = @"/usr/bin/unzip";
     task.arguments = @[@"-o", @"-q", zipPath, @"-d", destDir];
     @try {
         [task launch];
         [task waitUntilExit];
-        return task.terminationStatus == 0;
+        if (task.terminationStatus != 0) {
+            [fm removeItemAtPath:destDir error:nil];
+            return NO;
+        }
     } @catch (NSException *e) {
+        [fm removeItemAtPath:destDir error:nil];
         return NO;
     }
+
+    // 3. Post-extraction verification: reject any symlinks on disk
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:destDir];
+    for (NSString *rel in en) {
+        NSString *full = [destDir stringByAppendingPathComponent:rel];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) != 0 || S_ISLNK(st.st_mode)) {
+            [fm removeItemAtPath:destDir error:nil];
+            return NO;
+        }
+    }
+    return YES;
 }
 
 static NSString *findFileRecursive(NSString *dir, BOOL (^matcher)(NSString *name)) {
@@ -592,8 +691,8 @@ static NSString *findFileRecursive(NSString *dir, BOOL (^matcher)(NSString *name
     NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
     for (NSString *rel in en) {
         NSString *full = [dir stringByAppendingPathComponent:rel];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) {
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
             if (matcher([rel lastPathComponent])) return full;
         }
     }
@@ -605,8 +704,8 @@ static NSString *findDirectoryRecursive(NSString *dir, BOOL (^matcher)(NSString 
     NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
     for (NSString *rel in en) {
         NSString *full = [dir stringByAppendingPathComponent:rel];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) {
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
             if (matcher([rel lastPathComponent])) return full;
         }
     }
@@ -893,6 +992,18 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
     }
 }
 
+static BOOL isSafeGitHubSlug(NSString *s) {
+    if (s.length == 0 || s.length > 100) return NO;
+    if ([s isEqualToString:@"."] || [s isEqualToString:@".."]) return NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
 static NSString *normalizeGitHubRepo(NSString *raw) {
     NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (s.length == 0) return @"";
@@ -906,10 +1017,10 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     while ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
     if ([s hasSuffix:@".git"]) s = [s substringToIndex:s.length - 4];
     NSArray<NSString *> *parts = [s componentsSeparatedByString:@"/"];
-    if (parts.count >= 2 && parts[0].length > 0 && parts[1].length > 0) {
+    if (parts.count >= 2 && isSafeGitHubSlug(parts[0]) && isSafeGitHubSlug(parts[1])) {
         return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
     }
-    return s;
+    return @"";
 }
 
 - (NSString *)ghUserRepo {
@@ -924,7 +1035,11 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 - (NSString *)ghWorkflowFile {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:@"ghWorkflowFile"];
     NSString *t = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return t.length > 0 ? t : kDefaultWorkflowFile;
+    NSString *low = [t lowercaseString];
+    if (isSafeGitHubSlug(t) && ([low hasSuffix:@".yml"] || [low hasSuffix:@".yaml"])) {
+        return t;
+    }
+    return kDefaultWorkflowFile;
 }
 
 - (NSString *)ramSkuPreference {
@@ -1366,9 +1481,14 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     self.cfgCardBox.frame = NSMakeRect(pad, 54.0, cw, 134.0);
 }
 
+static BOOL isAllowedBundleStageExecRel(NSString *rel) {
+    return [rel isKindOfClass:[NSString class]] &&
+           [rel isEqualToString:@"Contents/MacOS/NativeAdrenoMetalV2"];
+}
+
 static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *rel = (execRel.length > 0) ? execRel : @"Contents/MacOS/NativeAdrenoMetalV2";
+    NSString *rel = isAllowedBundleStageExecRel(execRel) ? execRel : @"Contents/MacOS/NativeAdrenoMetalV2";
     NSArray<NSString *> *candidates = @[
         [@"/System/Library/Extensions/NativeAdrenoMetalV2.bundle" stringByAppendingPathComponent:rel],
         [@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle" stringByAppendingPathComponent:rel],
@@ -1408,7 +1528,6 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         return;
     }
     NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
-    int64_t totalBytes = 0;
     for (NSDictionary *item in combined) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSString *path = item[@"install_path"] ?: @"";
@@ -1423,7 +1542,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
             NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
-            NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
+            NSString *execRel = isAllowedBundleStageExecRel(item[@"executable_relpath"])
+                ? item[@"executable_relpath"] : @"Contents/MacOS/NativeAdrenoMetalV2";
             // 1. Compare against currently loaded system GPU bundle first
             if (wantSha.length == 64) {
                 NSString *sysExec = activeSystemMetalV2ExecPath(execRel);
@@ -1450,12 +1570,20 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             }
         }
         [pending addObject:item];
-        totalBytes += [item[@"size_bytes"] longLongValue];
     }
     self.pendingUserlandUpdates = pending;
+    [self refreshUserlandCardUI];
+}
+
+- (void)refreshUserlandCardUI {
+    NSArray<NSDictionary *> *pending = self.pendingUserlandUpdates;
     if (pending.count == 0) {
         [self setUserlandCardVisible:NO];
         return;
+    }
+    int64_t totalBytes = 0;
+    for (NSDictionary *item in pending) {
+        totalBytes += [item[@"size_bytes"] longLongValue];
     }
     NSDictionary *first = pending.firstObject;
     NSString *firstName = first[@"name"] ?: @"用户态组件";
@@ -1844,6 +1972,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSUInteger installedCount = 0;
         NSUInteger stagedCount = 0;
         BOOL selfUpdated = NO;
+        NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
 
         for (NSDictionary *item in items) {
             NSString *name = item[@"name"] ?: @"组件";
@@ -1960,6 +2089,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     break;
                 }
                 NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
+                if (!isAllowedBundleStageExecRel(execRel)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：未授权的组件可执行路径 (%@)", execRel];
+                    break;
+                }
                 NSString *srcExec = [srcBundle stringByAppendingPathComponent:execRel];
                 if (![fm fileExistsAtPath:srcExec]) {
                     errMsg = [NSString stringWithFormat:@"%@ 缺少可执行文件", bundleName];
@@ -2016,6 +2149,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"stagedMetalV2ArtifactId"];
                 }
                 stagedCount++;
+                [completedItems addObject:item];
                 continue;
             }
 
@@ -2091,6 +2225,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
                 selfUpdated = YES;
                 installedCount++;
+                [completedItems addObject:item];
                 continue;
             }
 
@@ -2141,6 +2276,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
             installedCount++;
+            [completedItems addObject:item];
         }
 
         if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
@@ -2148,27 +2284,45 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self.userlandBusy = NO;
+            NSMutableArray<NSDictionary *> *remaining = [NSMutableArray array];
+            for (NSDictionary *pItem in self.pendingUserlandUpdates) {
+                if (![completedItems containsObject:pItem]) {
+                    [remaining addObject:pItem];
+                }
+            }
+            if (selfUpdated) self.updaterSelfUpdateItem = nil;
             if (errMsg) {
-                self.userlandInstallButton.enabled = YES;
+                self.pendingUserlandUpdates = remaining;
+                if (remaining.count > 0) [self refreshUserlandCardUI];
+                self.userlandInstallButton.enabled = (remaining.count > 0);
                 self.userlandInstallButton.title = @"重试";
                 self.userlandSubtitle.textColor = [NSColor systemRedColor];
                 self.userlandSubtitle.stringValue = errMsg;
-            } else {
+            } else if (selfUpdated) {
                 self.pendingUserlandUpdates = nil;
-                if (selfUpdated) self.updaterSelfUpdateItem = nil;
                 self.userlandInstallButton.enabled = NO;
                 self.userlandSubtitle.textColor = [NSColor systemGreenColor];
-                if (selfUpdated) {
-                    self.userlandInstallButton.title = @"重启中…";
-                    self.userlandSubtitle.stringValue = @"✓ UniXNU Updater 已更新，正在自动重新打开新版…";
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        NSTask *openTask = [[NSTask alloc] init];
-                        openTask.launchPath = @"/usr/bin/open";
-                        openTask.arguments = @[@"-n", @"/Applications/UniXNU Updater.app"];
-                        @try { [openTask launch]; } @catch (NSException *e) {}
-                        [NSApp terminate:nil];
-                    });
-                } else if (installedCount == 0 && stagedCount > 0) {
+                self.userlandInstallButton.title = @"重启中…";
+                self.userlandSubtitle.stringValue = @"✓ UniXNU Updater 已更新，正在自动重新打开新版…";
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    NSTask *openTask = [[NSTask alloc] init];
+                    openTask.launchPath = @"/usr/bin/open";
+                    openTask.arguments = @[@"-n", @"/Applications/UniXNU Updater.app"];
+                    @try { [openTask launch]; } @catch (NSException *e) {}
+                    [NSApp terminate:nil];
+                });
+            } else if (remaining.count > 0) {
+                self.pendingUserlandUpdates = remaining;
+                [self refreshUserlandCardUI];
+                NSString *doneNote = (installedCount == 0 && stagedCount > 0)
+                    ? [NSString stringWithFormat:@"已校验暂存 %lu 项，尚余 %lu 项可更新", (unsigned long)stagedCount, (unsigned long)remaining.count]
+                    : [NSString stringWithFormat:@"已完成 %lu 项，尚余 %lu 项可更新", (unsigned long)(installedCount + stagedCount), (unsigned long)remaining.count];
+                [self postNotification:@"UniXNU 部分组件已更新" body:doneNote];
+            } else {
+                self.pendingUserlandUpdates = nil;
+                self.userlandInstallButton.enabled = NO;
+                self.userlandSubtitle.textColor = [NSColor systemGreenColor];
+                if (installedCount == 0 && stagedCount > 0) {
                     self.userlandInstallButton.title = @"已暂存";
                     self.userlandSubtitle.stringValue = @"✓ 已校验并暂存 NativeAdrenoMetalV2.bundle（需配套 gpuaddon + trustcache 打包）";
                     [self postNotification:@"UniXNU GPU 组件已暂存"
@@ -2595,9 +2749,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 - (void)postNotification:(NSString *)title body:(NSString *)body {
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = @"/usr/bin/osascript";
-    NSString *et = [title stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-    NSString *eb = [body stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-    task.arguments = @[@"-e", [NSString stringWithFormat:@"display notification \"%@\" with title \"%@\" sound name \"Glass\"", eb, et]];
+    task.arguments = @[
+        @"-e", @"on run argv",
+        @"-e", @"display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"",
+        @"-e", @"end run",
+        @"--", title ?: @"", body ?: @""
+    ];
     @try { [task launch]; } @catch (NSException *e) {}
 }
 
@@ -3821,7 +3978,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     const int kThreads = 6;
     NSString *stageDir = userStageDir();
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:stageDir
+  withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @(0700)}
+                        error:nil];
 
     self.mtTotalBytes = totalBytes;
     self.dlStartTime = [NSDate timeIntervalSinceReferenceDate];
@@ -3980,7 +4140,10 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 didFinishDownloadingToURL:(NSURL *)location {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *stageDir = userStageDir();
-    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:stageDir
+  withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @(0700)}
+                        error:nil];
 
     BOOL isZip = [self.manifest[@"is_zip"] boolValue];
     NSString *fname = self.manifest[@"filename"] ?: @"vendor_boot_ota.img";
@@ -4176,7 +4339,32 @@ didFinishDownloadingToURL:(NSURL *)location {
                                                           repeats:YES];
 
     NSString *part = self.manifest[@"partition"] ?: @"vendor_boot";
-    NSString *argVal = [NSString stringWithFormat:@"kern.unixnu_ota_flash=%@:%@:%@", part, sha256, dest];
+    NSString *shaLow = [sha256 lowercaseString] ?: @"";
+    NSString *stagePrefix = [userStageDir() stringByAppendingString:@"/"];
+    struct stat imgSt;
+    BOOL validPart = ([part isEqualToString:@"vendor_boot"] || [part isEqualToString:@"boot"]);
+    BOOL validDest = ([dest hasPrefix:stagePrefix] &&
+                      ![dest containsString:@":"] &&
+                      ![dest containsString:@"\n"] &&
+                      ![dest containsString:@"\r"] &&
+                      lstat(dest.fileSystemRepresentation, &imgSt) == 0 &&
+                      S_ISREG(imgSt.st_mode));
+    if (!validPart || !isValidSha256Hex(shaLow) || !validDest) {
+        [self.flashPollTimer invalidate];
+        self.flashPollTimer = nil;
+        [self releaseAuthRef];
+        self.busy = NO;
+        self.checkButton.enabled = YES;
+        self.cloudBuildButton.enabled = YES;
+        self.updateButton.enabled = YES;
+        self.updateButton.title = @"重试";
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = !validPart
+            ? [NSString stringWithFormat:@"安全拦截：非法目标分区 (%@)", part]
+            : @"安全拦截：写盘参数或镜像路径异常";
+        return;
+    }
+    NSString *argVal = [NSString stringWithFormat:@"kern.unixnu_ota_flash=%@:%@:%@", part, shaLow, dest];
     AuthorizationRef auth = self.authRef;
     self.authRef = NULL;
 

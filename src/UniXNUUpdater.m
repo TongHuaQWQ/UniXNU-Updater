@@ -1069,21 +1069,22 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
         NSString *kind = item[@"kind"] ?: @"file";
-        if (path.length == 0) continue;
-        if ([kind isEqualToString:@"bundle_zip"]) {
+        if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
-            NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedMetalV2ArtifactId"] ?: @"";
+            NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
+            NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
             NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
-            NSString *execPath = [path stringByAppendingPathComponent:execRel];
-            BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:execPath];
-            if (bundlePresent && artId.length > 0 && [artId isEqualToString:installedArtId]) {
-                continue; // Already installed this exact GitHub Actions artifact
+            NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
+            BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
+            if (bundlePresent && artId.length > 0 && [artId isEqualToString:stagedArtId]) {
+                continue; // Already downloaded, verified, and staged this exact artifact
             }
             if (bundlePresent && wantSha.length == 64) {
-                NSString *diskSha = [[sha256OfFile(execPath) lowercaseString] ?: @"" copy];
+                NSString *diskSha = [[sha256OfFile(stagedExec) lowercaseString] ?: @"" copy];
                 if ([diskSha isEqualToString:wantSha]) continue;
             }
         } else {
+            if (path.length == 0) continue;
             NSString *diskSha = [[sha256OfFile(path) lowercaseString] ?: @"" copy];
             if (wantSha.length == 64 && [diskSha isEqualToString:wantSha]) {
                 continue; // Already up to date on disk!
@@ -1103,15 +1104,23 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     NSString *sizeStr = totalBytes >= 1048576
         ? [NSString stringWithFormat:@"%.1f MB", (double)totalBytes / 1048576.0]
         : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)totalBytes / 1024.0)];
+    BOOL allStageOnly = YES;
+    for (NSDictionary *item in pending) {
+        if (![item[@"kind"] isEqualToString:@"bundle_stage"]) { allStageOnly = NO; break; }
+    }
     if (pending.count == 1) {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新 · %@", firstName];
-        self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
+        self.userlandSubtitle.stringValue = allStageOnly
+            ? [NSString stringWithFormat:@"版本 %@ · %@ · 校验暂存（需配套 trustcache）", firstVer, sizeStr]
+            : [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
     } else {
-        self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项用户态组件）", (unsigned long)pending.count];
-        self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 免重启热更新", firstName, sizeStr];
+        self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项组件）", (unsigned long)pending.count];
+        self.userlandSubtitle.stringValue = allStageOnly
+            ? [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 校验暂存", firstName, sizeStr]
+            : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 免重启热更新", firstName, sizeStr];
     }
     self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
-    self.userlandInstallButton.title = @"立即安装";
+    self.userlandInstallButton.title = allStageOnly ? @"下载校验" : @"立即安装";
     self.userlandInstallButton.enabled = !self.userlandBusy;
     [self setUserlandCardVisible:YES];
 }
@@ -1124,8 +1133,14 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         NSString *ver  = item[@"version"] ?: @"";
         NSString *path = item[@"install_path"] ?: @"";
         NSString *notes = item[@"notes"] ?: @"优化与稳定性修复";
+        BOOL isStage = [item[@"kind"] isEqualToString:@"bundle_stage"];
         [md appendFormat:@"### %@ (%@)\n", name, ver];
-        [md appendFormat:@"- 安装路径：`%@`\n", path];
+        if (isStage) {
+            NSString *bname = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
+            [md appendFormat:@"- 暂存路径：`%@`\n", [userStageDir() stringByAppendingPathComponent:bname]];
+        } else {
+            [md appendFormat:@"- 安装路径：`%@`\n", path];
+        }
         [md appendFormat:@"- %@\n\n", notes];
     }
     const CGFloat sw = 420.0, sh = 310.0, spad = 18.0, scw = sw - spad * 2.0;
@@ -1179,7 +1194,6 @@ static BOOL isAllowedUserlandInstallPath(NSString *path) {
         allowed = [NSSet setWithArray:@[
             @"/usr/local/bin/uke-rotationsync",
             @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
-            @"/Library/GPUBundles/NativeAdrenoMetalV2.bundle",
         ]];
     });
     return [allowed containsObject:path];
@@ -1240,29 +1254,35 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     if (self.userlandBusy || self.pendingUserlandUpdates.count == 0) return;
     NSArray<NSDictionary *> *items = [self.pendingUserlandUpdates copy];
     BOOL isGitHubMode = [self isGitHubChannelSelected];
+    BOOL needsRootAuth = NO;
+    for (NSDictionary *item in items) {
+        if (![item[@"kind"] isEqualToString:@"bundle_stage"]) { needsRootAuth = YES; break; }
+    }
     self.userlandBusy = YES;
     self.userlandInstallButton.enabled = NO;
-    self.userlandInstallButton.title = @"授权中…";
+    self.userlandInstallButton.title = needsRootAuth ? @"授权中…" : @"下载中…";
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         AuthorizationRef auth = NULL;
-        OSStatus st = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth);
-        if (st == errAuthorizationSuccess) {
-            AuthorizationItem right = { kAuthorizationRightExecute, 0, NULL, 0 };
-            AuthorizationRights rights = { 1, &right };
-            AuthorizationFlags flags = kAuthorizationFlagDefaults | kAuthorizationFlagInteractionAllowed | kAuthorizationFlagPreAuthorize | kAuthorizationFlagExtendRights;
-            st = AuthorizationCopyRights(auth, &rights, NULL, flags, NULL);
-        }
-        if (st != errAuthorizationSuccess || !auth) {
-            if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.userlandBusy = NO;
-                self.userlandInstallButton.enabled = YES;
-                self.userlandInstallButton.title = @"立即安装";
-                self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
-                self.userlandSubtitle.stringValue = (st == errAuthorizationCanceled) ? @"已取消密码授权" : @"密码授权未通过";
-            });
-            return;
+        if (needsRootAuth) {
+            OSStatus st = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth);
+            if (st == errAuthorizationSuccess) {
+                AuthorizationItem right = { kAuthorizationRightExecute, 0, NULL, 0 };
+                AuthorizationRights rights = { 1, &right };
+                AuthorizationFlags flags = kAuthorizationFlagDefaults | kAuthorizationFlagInteractionAllowed | kAuthorizationFlagPreAuthorize | kAuthorizationFlagExtendRights;
+                st = AuthorizationCopyRights(auth, &rights, NULL, flags, NULL);
+            }
+            if (st != errAuthorizationSuccess || !auth) {
+                if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.userlandBusy = NO;
+                    self.userlandInstallButton.enabled = YES;
+                    self.userlandInstallButton.title = @"立即安装";
+                    self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
+                    self.userlandSubtitle.stringValue = (st == errAuthorizationCanceled) ? @"已取消密码授权" : @"密码授权未通过";
+                });
+                return;
+            }
         }
 
         // Private 0700 per-run staging directory (prevents /tmp symlink / TOCTOU races).
@@ -1274,6 +1294,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                                                         error:nil];
         NSString *errMsg = nil;
         NSUInteger installedCount = 0;
+        NSUInteger stagedCount = 0;
 
         for (NSDictionary *item in items) {
             NSString *name = item[@"name"] ?: @"组件";
@@ -1283,42 +1304,39 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *mode = item[@"mode"] ?: @"0755";
             NSString *svc = item[@"restart_service"] ?: @"";
             NSString *kind = item[@"kind"] ?: @"file";
-            BOOL isBundleZip = [kind isEqualToString:@"bundle_zip"];
+            BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
             BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
-            if (!isAllowedUserlandInstallPath(dstPath)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
-                break;
-            }
-            if (!isBundleZip && !isAllowedUserlandMode(mode)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
-                break;
-            }
-            if (!isAllowedUserlandService(svc)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：服务不在白名单内 (%@)", svc];
-                break;
-            }
-            if (!isBundleZip && !isValidSha256Hex(wantSha)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 SHA-256 校验值", name];
-                break;
+            if (!isBundleStage) {
+                if (!isAllowedUserlandInstallPath(dstPath)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
+                    break;
+                }
+                if (!isAllowedUserlandMode(mode)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
+                    break;
+                }
+                if (!isAllowedUserlandService(svc)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：服务不在白名单内 (%@)", svc];
+                    break;
+                }
+                if (!isValidSha256Hex(wantSha)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 SHA-256 校验值", name];
+                    break;
+                }
+                struct stat dstSt;
+                if (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：目标路径为符号链接 (%@)", dstPath];
+                    break;
+                }
             }
             if (isGitHubMode && ![urlStr hasPrefix:@"https://"]) {
                 errMsg = [NSString stringWithFormat:@"安全拦截：云端模式仅允许 HTTPS 下载 (%@)", name];
                 break;
             }
-            struct stat dstSt;
-            if (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：目标路径为符号链接 (%@)", dstPath];
-                break;
-            }
-            NSString *dstParent = [dstPath stringByDeletingLastPathComponent];
-            if (lstat(dstParent.fileSystemRepresentation, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
-                errMsg = [NSString stringWithFormat:@"安全拦截：目标父目录为符号链接 (%@)", dstParent];
-                break;
-            }
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                self.userlandInstallButton.title = @"安装中…";
+                self.userlandInstallButton.title = isBundleStage ? @"校验中…" : @"安装中…";
                 self.userlandSubtitle.textColor = [NSColor systemOrangeColor];
                 self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"正在下载并校验 %@…", name];
             });
@@ -1361,15 +1379,16 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：不支持的来源协议 (%@)", name];
                 break;
             }
-            NSUInteger maxBytes = isBundleZip ? (64 * 1024 * 1024) : (32 * 1024 * 1024);
+            NSUInteger maxBytes = isBundleStage ? (64 * 1024 * 1024) : (32 * 1024 * 1024);
             if (!blob || blob.length == 0 || blob.length > maxBytes) {
                 errMsg = [NSString stringWithFormat:@"下载 %@ 失败或体积异常", name];
                 break;
             }
 
-            if (isBundleZip) {
-                NSString *zipPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.zip", (unsigned long)installedCount]];
-                NSString *unDir = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu_un", (unsigned long)installedCount]];
+            if (isBundleStage) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.zip", (unsigned long)(installedCount + stagedCount)]];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu_un", (unsigned long)(installedCount + stagedCount)]];
                 if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
                     errMsg = [NSString stringWithFormat:@"暂存 %@ 压缩包失败", name];
                     break;
@@ -1378,7 +1397,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     errMsg = [NSString stringWithFormat:@"解压 %@ Artifact 失败", name];
                     break;
                 }
-                NSString *bundleName = [dstPath lastPathComponent];
+                NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
+                if (![bundleName isEqualToString:@"NativeAdrenoMetalV2.bundle"]) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：未授权的组件包 (%@)", bundleName];
+                    break;
+                }
                 NSString *srcBundle = findDirectoryRecursive(unDir, ^BOOL(NSString *n) {
                     return [n isEqualToString:bundleName];
                 });
@@ -1388,19 +1411,17 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
                 NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
                 NSString *srcExec = [srcBundle stringByAppendingPathComponent:execRel];
-                if (![[NSFileManager defaultManager] fileExistsAtPath:srcExec]) {
+                if (![fm fileExistsAtPath:srcExec]) {
                     errMsg = [NSString stringWithFormat:@"%@ 缺少可执行文件", bundleName];
                     break;
                 }
+                NSString *shaFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n hasSuffix:@".sha256"];
+                });
                 NSString *bundleSha = wantSha;
-                if (!isValidSha256Hex(bundleSha)) {
-                    NSString *shaFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
-                        return [n hasSuffix:@".sha256"];
-                    });
-                    if (shaFile) {
-                        NSString *shaTxt = [NSString stringWithContentsOfFile:shaFile encoding:NSUTF8StringEncoding error:nil];
-                        bundleSha = parseFirstSha256HexFromText(shaTxt) ?: @"";
-                    }
+                if (!isValidSha256Hex(bundleSha) && shaFile) {
+                    NSString *shaTxt = [NSString stringWithContentsOfFile:shaFile encoding:NSUTF8StringEncoding error:nil];
+                    bundleSha = parseFirstSha256HexFromText(shaTxt) ?: @"";
                 }
                 if (!isValidSha256Hex(bundleSha)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 .sha256 校验文件", name];
@@ -1416,51 +1437,30 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     break;
                 }
 
-                NSString *tmpNew = [dstParent stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.new", bundleName]];
-                NSString *tmpOld = [dstParent stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.old", bundleName]];
-                char *mkdirArgs[] = { "-p", (char *)dstParent.fileSystemRepresentation, NULL };
-                if (runRootBinary(auth, "/bin/mkdir", mkdirArgs) != errAuthorizationSuccess) {
-                    errMsg = [NSString stringWithFormat:@"创建目录 %@ 失败", dstParent];
+                // Stage into user-private 0700 directory; do NOT overwrite /Library/GPUBundles
+                // because 16K images load /System/Library/Extensions/NativeAdrenoMetalV2.bundle
+                // with matching trustcache CDHash.
+                NSString *outRoot = userStageDir();
+                [fm createDirectoryAtPath:outRoot
+              withIntermediateDirectories:YES
+                               attributes:@{NSFilePosixPermissions: @(0700)}
+                                    error:nil];
+                NSString *stagedBundle = [outRoot stringByAppendingPathComponent:bundleName];
+                [fm removeItemAtPath:stagedBundle error:nil];
+                if (![fm moveItemAtPath:srcBundle toPath:stagedBundle error:nil]) {
+                    errMsg = [NSString stringWithFormat:@"暂存 %@ 失败", bundleName];
                     break;
                 }
-                char *rmNewArgs[] = { "-rf", (char *)tmpNew.fileSystemRepresentation, NULL };
-                (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
-                char *dittoArgs[] = { (char *)srcBundle.fileSystemRepresentation, (char *)tmpNew.fileSystemRepresentation, NULL };
-                if (runRootBinary(auth, "/usr/bin/ditto", dittoArgs) != errAuthorizationSuccess) {
-                    errMsg = [NSString stringWithFormat:@"拷贝 %@ 到暂存目录失败", name];
-                    break;
-                }
-                char *chownArgs[] = { "-R", "root:wheel", (char *)tmpNew.fileSystemRepresentation, NULL };
-                (void)runRootBinary(auth, "/usr/sbin/chown", chownArgs);
-
-                char *rmOldArgs[] = { "-rf", (char *)tmpOld.fileSystemRepresentation, NULL };
-                (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
-                BOOL hadOld = [[NSFileManager defaultManager] fileExistsAtPath:dstPath];
-                if (hadOld) {
-                    char *mvOldArgs[] = { (char *)dstPath.fileSystemRepresentation, (char *)tmpOld.fileSystemRepresentation, NULL };
-                    if (runRootBinary(auth, "/bin/mv", mvOldArgs) != errAuthorizationSuccess) {
-                        (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
-                        errMsg = [NSString stringWithFormat:@"备份旧版 %@ 失败", name];
-                        break;
-                    }
-                }
-                char *mvNewArgs[] = { (char *)tmpNew.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
-                if (runRootBinary(auth, "/bin/mv", mvNewArgs) != errAuthorizationSuccess) {
-                    if (hadOld) {
-                        char *restoreArgs[] = { (char *)tmpOld.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
-                        (void)runRootBinary(auth, "/bin/mv", restoreArgs);
-                    }
-                    errMsg = [NSString stringWithFormat:@"替换 %@ 失败（已回滚旧版）", name];
-                    break;
-                }
-                if (hadOld) {
-                    (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                if (shaFile) {
+                    NSString *stagedSha = [outRoot stringByAppendingPathComponent:[shaFile lastPathComponent]];
+                    [fm removeItemAtPath:stagedSha error:nil];
+                    [fm copyItemAtPath:shaFile toPath:stagedSha error:nil];
                 }
                 NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
-                if (artId.length > 0 && [dstPath isEqualToString:@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle"]) {
-                    [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedMetalV2ArtifactId"];
+                if (artId.length > 0) {
+                    [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"stagedMetalV2ArtifactId"];
                 }
-                installedCount++;
+                stagedCount++;
                 continue;
             }
 
@@ -1500,7 +1500,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             installedCount++;
         }
 
-        AuthorizationFree(auth, kAuthorizationFlagDefaults);
+        if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
         [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1513,11 +1513,23 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             } else {
                 self.pendingUserlandUpdates = nil;
                 self.userlandInstallButton.enabled = NO;
-                self.userlandInstallButton.title = @"已安装";
                 self.userlandSubtitle.textColor = [NSColor systemGreenColor];
-                self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"✓ 已完成 %lu 项用户态组件热更新（无需重启，已生效）", (unsigned long)installedCount];
-                [self postNotification:@"UniXNU 用户态组件已更新"
-                                  body:[NSString stringWithFormat:@"已完成 %lu 项组件安装并立即生效，无需重启。", (unsigned long)installedCount]];
+                if (installedCount == 0 && stagedCount > 0) {
+                    self.userlandInstallButton.title = @"已暂存";
+                    self.userlandSubtitle.stringValue = @"✓ 已校验并暂存 NativeAdrenoMetalV2.bundle（需配套 gpuaddon + trustcache 打包）";
+                    [self postNotification:@"UniXNU GPU 组件已暂存"
+                                      body:@"NativeAdrenoMetalV2.bundle 已通过 SHA-256 与签名校验并暂存（需随 gpuaddon + trustcache 打包生效）。"];
+                } else if (stagedCount > 0) {
+                    self.userlandInstallButton.title = @"已完成";
+                    self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"✓ 已热更新 %lu 项组件，另暂存 %lu 项（需配套 trustcache）", (unsigned long)installedCount, (unsigned long)stagedCount];
+                    [self postNotification:@"UniXNU 组件更新完成"
+                                      body:[NSString stringWithFormat:@"已完成 %lu 项热更新，并校验暂存 %lu 项组件包。", (unsigned long)installedCount, (unsigned long)stagedCount]];
+                } else {
+                    self.userlandInstallButton.title = @"已安装";
+                    self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"✓ 已完成 %lu 项用户态组件热更新（无需重启，已生效）", (unsigned long)installedCount];
+                    [self postNotification:@"UniXNU 用户态组件已更新"
+                                      body:[NSString stringWithFormat:@"已完成 %lu 项组件安装并立即生效，无需重启。", (unsigned long)installedCount]];
+                }
             }
         });
     });
@@ -2450,16 +2462,16 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSMutableArray<NSDictionary *> *synthUserland = [NSMutableArray array];
             if (metalArt && [metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
                 [synthUserland addObject:@{
-                    @"name": @"NativeAdrenoMetalV2 驱动",
+                    @"name": @"NativeAdrenoMetalV2 驱动包",
                     @"version": [NSString stringWithFormat:@"Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
-                    @"kind": @"bundle_zip",
+                    @"kind": @"bundle_stage",
                     @"requires_auth": @YES,
                     @"url": metalArt[@"archive_download_url"] ?: @"",
                     @"size_bytes": metalArt[@"size_in_bytes"] ?: @0,
                     @"artifact_id": metalArt[@"id"] ?: @0,
-                    @"install_path": @"/Library/GPUBundles/NativeAdrenoMetalV2.bundle",
+                    @"bundle_name": @"NativeAdrenoMetalV2.bundle",
                     @"executable_relpath": @"Contents/MacOS/NativeAdrenoMetalV2",
-                    @"notes": @"来自个人仓库 CI 的 Adreno 732 NativeAdrenoMetalV2.bundle（安装前强制校验 .sha256 与代码签名，安装后新启动应用生效，桌面建议注销或重启生效）。",
+                    @"notes": @"来自个人仓库 CI 的 Adreno 732 NativeAdrenoMetalV2.bundle。16K 镜像默认从 /System/Library/Extensions/ 加载并受 trustcache 校验，本操作仅执行 SHA-256 与代码签名校验后暂存，供 gpuaddon + trustcache 配套打包使用，不会误覆盖系统目录。",
                 }];
             }
 

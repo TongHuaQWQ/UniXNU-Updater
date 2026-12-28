@@ -18,9 +18,9 @@
   - 支持 HTTP Range 6 线程分块下载与退出后断点续传；
   - 支持 UFS LUN 4 非活动备用槽写入 + 回读 SHA-256 核验 + 原子切槽（无内核写盘接口时自动保持「安全演练模式」）；
   - 支持 **「历史回退…」**：从个人仓库最近成功构建的任意历史版本一键切换/回退。
-- **用户态组件与 GPU 驱动热更新（对标 macOS「其他可用更新」）**：
-  - 自动比对磁盘文件 SHA-256，发现新版用户态守护进程（如 `uke-rotationsync`）或个人 CI 产出的 `uke-nativemetal-v2`（`NativeAdrenoMetalV2.bundle`）时平滑展开「其他可用更新」卡片；
-  - 强制校验 `.sha256` 与 `codesign --verify --strict`，授权后原子安装。
+- **用户态组件热更新 & GPU 驱动包校验暂存（对标 macOS「其他可用更新」）**：
+  - 自动比对磁盘文件 SHA-256，发现新版用户态守护进程（如 `uke-rotationsync`）时授权原子安装并免重启热生效；
+  - 发现个人 CI 产出的 `uke-nativemetal-v2`（`NativeAdrenoMetalV2.bundle`）时，支持免提权下载并强制校验 `.sha256` 与 `codesign --verify --strict` 后暂存至用户私有目录，供 `gpuaddon` + `trustcache` 配套打包使用（避免误写 `/Library/GPUBundles/`）。
 - **原生体验细节**：
   - 原生 Markdown 富文本渲染更新日志；
   - 顶部 `ⓘ` 按钮弹出毛玻璃卡片式当前版本详情 Sheet；

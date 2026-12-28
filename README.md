@@ -9,16 +9,18 @@
 ## 核心特性
 
 - **零公开二进制分发（个人 Fork 云构建模式）**：
-  - 只需配置你自己的设备仓库 Fork 与 Fine-Grained PAT（本地 `IOPlatformUUID` 绑定 AES-256-CBC 加密保存，不上传任何第三方）；
+  - 只需配置你自己的设备仓库 Fork 与 Fine-Grained PAT（优先 Data Protection Keychain，回退本地 `IOPlatformUUID` 绑定 AES-256-CBC + 随机 IV + HMAC-SHA256 加密保存，不上传任何第三方）；
+  - 自动识别 `8 GB / 12 GB` 内存规格并透传 `ram_sku` 至云端构建；
   - 自动检测上游仓库最新提交（`commits/main`）、`ota-changelog.json` 与最新 Release 说明；
-  - 一键同步上游（`merge-upstream`）并触发个人仓库 GitHub Actions 云端构建，实时展示步骤级构建进度、编译机排队状态与失败步骤诊断。
+  - 一键同步上游（`merge-upstream`）并触发个人仓库 GitHub Actions 云端构建，实时展示步骤级构建进度、编译机排队状态与失败步骤诊断；
+  - 兼容完整 OTA 镜像（`ota-image` / `images-*`）与组件包模式（`uke-kernel-min` 校验暂存 + `uke-nativemetal-v2` GPU 驱动自动识别）。
 - **6 线程断点续传 + A/B 双槽安全更新**：
   - 支持 HTTP Range 6 线程分块下载与退出后断点续传；
   - 支持 UFS LUN 4 非活动备用槽写入 + 回读 SHA-256 核验 + 原子切槽（无内核写盘接口时自动保持「安全演练模式」）；
   - 支持 **「历史回退…」**：从个人仓库最近成功构建的任意历史版本一键切换/回退。
-- **用户态组件免重启热更新（对标 macOS「其他可用更新」）**：
-  - 自动比对磁盘文件 SHA-256，发现新版用户态守护进程（如 `uke-rotationsync`）时平滑展开「其他可用更新」卡片；
-  - 授权后直接原子安装并重启服务，无需重启系统。
+- **用户态组件与 GPU 驱动热更新（对标 macOS「其他可用更新」）**：
+  - 自动比对磁盘文件 SHA-256，发现新版用户态守护进程（如 `uke-rotationsync`）或个人 CI 产出的 `uke-nativemetal-v2`（`NativeAdrenoMetalV2.bundle`）时平滑展开「其他可用更新」卡片；
+  - 强制校验 `.sha256` 与 `codesign --verify --strict`，授权后原子安装。
 - **原生体验细节**：
   - 原生 Markdown 富文本渲染更新日志；
   - 顶部 `ⓘ` 按钮弹出毛玻璃卡片式当前版本详情 Sheet；
@@ -36,7 +38,7 @@
 
 ```bash
 chmod +x scripts/build-macos.sh
-./scripts/build-macos.sh 0.3.4
+./scripts/build-macos.sh 0.3.5
 open "build/UniXNU Updater.app"
 ```
 

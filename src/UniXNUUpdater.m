@@ -3,6 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonCryptor.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonHMAC.h>
 #import <IOKit/IOKitLib.h>
 #import <Security/Authorization.h>
 #import <Security/AuthorizationTags.h>
@@ -16,6 +17,11 @@ static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
 static NSString *const kDefaultWorkflowFile = @"build-kernel-min.yml";
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
+
+static NSString *appBundleVersionString(void) {
+    NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    return (v.length > 0) ? v : @"0.3.5";
+}
 
 static NSString *userStageDir(void) {
     NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
@@ -46,7 +52,7 @@ static NSString *stableHardwareUUID(void) {
     return @"unixnu-uke-stable-id";
 }
 
-static void deriveDeviceKey(unsigned char outKey[32], unsigned char outIv[16]) {
+static void deriveLegacyDeviceKey(unsigned char outKey[32], unsigned char outIv[16]) {
     NSString *seed = [NSString stringWithFormat:@"%@|%@|%@", kKeychainService, stableHardwareUUID(), NSUserName()];
     NSData *d = [seed dataUsingEncoding:NSUTF8StringEncoding];
     CC_SHA256(d.bytes, (CC_LONG)d.length, outKey);
@@ -54,6 +60,14 @@ static void deriveDeviceKey(unsigned char outKey[32], unsigned char outIv[16]) {
     unsigned char h2[32];
     CC_SHA256(ivSeed.bytes, (CC_LONG)ivSeed.length, h2);
     memcpy(outIv, h2, 16);
+}
+
+static void deriveDeviceKeyV2(unsigned char outEncKey[32], unsigned char outMacKey[32]) {
+    NSString *seed = [NSString stringWithFormat:@"%@|%@|%@", kKeychainService, stableHardwareUUID(), NSUserName()];
+    NSData *encSeed = [[seed stringByAppendingString:@"|enc-v2"] dataUsingEncoding:NSUTF8StringEncoding];
+    CC_SHA256(encSeed.bytes, (CC_LONG)encSeed.length, outEncKey);
+    NSData *macSeed = [[seed stringByAppendingString:@"|mac-v2"] dataUsingEncoding:NSUTF8StringEncoding];
+    CC_SHA256(macSeed.bytes, (CC_LONG)macSeed.length, outMacKey);
 }
 
 static NSString *loadGitHubPAT(void) {
@@ -75,8 +89,41 @@ static NSString *loadGitHubPAT(void) {
     // 2. Fallback: device-bound AES-256-CBC encrypted file (0600)
     NSData *enc = [NSData dataWithContentsOfFile:patStoragePath()];
     if (enc.length == 0) return @"";
+
+    // v2 format: "UXP2" (4) || random IV (16) || HMAC-SHA256 (32) || ciphertext
+    if (enc.length > 52 && memcmp(enc.bytes, "UXP2", 4) == 0) {
+        const unsigned char *bytes = (const unsigned char *)enc.bytes;
+        const unsigned char *iv = bytes + 4;
+        const unsigned char *mac = bytes + 20;
+        const unsigned char *ct = bytes + 52;
+        size_t ctLen = enc.length - 52;
+
+        unsigned char encKey[32], macKey[32], wantMac[32];
+        deriveDeviceKeyV2(encKey, macKey);
+
+        CCHmacContext hctx;
+        CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
+        CCHmacUpdate(&hctx, bytes, 20); // "UXP2" || iv
+        CCHmacUpdate(&hctx, ct, ctLen);
+        CCHmacFinal(&hctx, wantMac);
+        if (timingsafe_bcmp(mac, wantMac, sizeof(wantMac)) != 0) {
+            return @"";
+        }
+
+        NSMutableData *plain = [NSMutableData dataWithLength:ctLen + kCCBlockSizeAES128];
+        size_t outLen = 0;
+        CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                     encKey, sizeof(encKey), iv, ct, ctLen,
+                                     plain.mutableBytes, plain.length, &outLen);
+        if (st != kCCSuccess) return @"";
+        plain.length = outLen;
+        NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
+        return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    }
+
+    // Legacy v1 format fallback (seamless upgrade for existing users)
     unsigned char key[32], iv[16];
-    deriveDeviceKey(key, iv);
+    deriveLegacyDeviceKey(key, iv);
     NSMutableData *plain = [NSMutableData dataWithLength:enc.length + kCCBlockSizeAES128];
     size_t outLen = 0;
     CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
@@ -113,22 +160,40 @@ static BOOL saveGitHubPAT(NSString *pat) {
         return YES;
     }
 
-    // Fallback: device-bound AES-256-CBC encrypted 0600 file (no Keychain dialog)
+    // Fallback: device-bound AES-256-CBC + random IV + HMAC-SHA256 encrypted 0600 file
     [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
   withIntermediateDirectories:YES
                    attributes:@{NSFilePosixPermissions: @0700}
                         error:nil];
     NSData *plain = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
-    unsigned char key[32], iv[16];
-    deriveDeviceKey(key, iv);
-    NSMutableData *enc = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
+    unsigned char encKey[32], macKey[32], iv[16];
+    deriveDeviceKeyV2(encKey, macKey);
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(iv), iv) != errSecSuccess) {
+        return NO;
+    }
+    NSMutableData *ct = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
     size_t outLen = 0;
     CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                 key, sizeof(key), iv, plain.bytes, plain.length,
-                                 enc.mutableBytes, enc.length, &outLen);
+                                 encKey, sizeof(encKey), iv, plain.bytes, plain.length,
+                                 ct.mutableBytes, ct.length, &outLen);
     if (st != kCCSuccess) return NO;
-    enc.length = outLen;
-    if (![enc writeToFile:path atomically:YES]) return NO;
+    ct.length = outLen;
+
+    unsigned char mac[32];
+    CCHmacContext hctx;
+    CCHmacInit(&hctx, kCCHmacAlgSHA256, macKey, sizeof(macKey));
+    CCHmacUpdate(&hctx, "UXP2", 4);
+    CCHmacUpdate(&hctx, iv, sizeof(iv));
+    CCHmacUpdate(&hctx, ct.bytes, ct.length);
+    CCHmacFinal(&hctx, mac);
+
+    NSMutableData *blob = [NSMutableData dataWithCapacity:4 + sizeof(iv) + sizeof(mac) + ct.length];
+    [blob appendBytes:"UXP2" length:4];
+    [blob appendBytes:iv length:sizeof(iv)];
+    [blob appendBytes:mac length:sizeof(mac)];
+    [blob appendData:ct];
+
+    if (![blob writeToFile:path atomically:YES]) return NO;
     [fm setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
     return YES;
 }
@@ -432,6 +497,35 @@ static NSString *findFileRecursive(NSString *dir, BOOL (^matcher)(NSString *name
     return nil;
 }
 
+static NSString *findDirectoryRecursive(NSString *dir, BOOL (^matcher)(NSString *name)) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+    for (NSString *rel in en) {
+        NSString *full = [dir stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) {
+            if (matcher([rel lastPathComponent])) return full;
+        }
+    }
+    return nil;
+}
+
+static NSString *parseFirstSha256HexFromText(NSString *text) {
+    if (![text isKindOfClass:[NSString class]] || text.length < 64) return nil;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSString *tok in [text componentsSeparatedByCharactersInSet:ws]) {
+        NSString *low = [tok lowercaseString];
+        if (low.length != 64) continue;
+        BOOL ok = YES;
+        for (NSUInteger i = 0; i < 64; i++) {
+            unichar c = [low characterAtIndex:i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { ok = NO; break; }
+        }
+        if (ok) return low;
+    }
+    return nil;
+}
+
 @interface UniXNUUpdaterApp : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate, NSURLSessionTaskDelegate>
 @property (strong) NSWindow *window;
 @property (strong) NSStatusItem *statusItem;
@@ -667,7 +761,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
                                                          NSWindowStyleMaskFullSizeContentView)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    self.window.title = @"UniXNU 更新 v0.3.4";
+    self.window.title = [NSString stringWithFormat:@"UniXNU 更新 v%@", appBundleVersionString()];
     self.window.titlebarAppearsTransparent = YES;
     self.window.releasedWhenClosed = NO;
     [self.window center];
@@ -974,10 +1068,26 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
+        NSString *kind = item[@"kind"] ?: @"file";
         if (path.length == 0) continue;
-        NSString *diskSha = [[sha256OfFile(path) lowercaseString] ?: @"" copy];
-        if (wantSha.length == 64 && [diskSha isEqualToString:wantSha]) {
-            continue; // Already up to date on disk!
+        if ([kind isEqualToString:@"bundle_zip"]) {
+            NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+            NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedMetalV2ArtifactId"] ?: @"";
+            NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
+            NSString *execPath = [path stringByAppendingPathComponent:execRel];
+            BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:execPath];
+            if (bundlePresent && artId.length > 0 && [artId isEqualToString:installedArtId]) {
+                continue; // Already installed this exact GitHub Actions artifact
+            }
+            if (bundlePresent && wantSha.length == 64) {
+                NSString *diskSha = [[sha256OfFile(execPath) lowercaseString] ?: @"" copy];
+                if ([diskSha isEqualToString:wantSha]) continue;
+            }
+        } else {
+            NSString *diskSha = [[sha256OfFile(path) lowercaseString] ?: @"" copy];
+            if (wantSha.length == 64 && [diskSha isEqualToString:wantSha]) {
+                continue; // Already up to date on disk!
+            }
         }
         [pending addObject:item];
         totalBytes += [item[@"size_bytes"] longLongValue];
@@ -1069,6 +1179,7 @@ static BOOL isAllowedUserlandInstallPath(NSString *path) {
         allowed = [NSSet setWithArray:@[
             @"/usr/local/bin/uke-rotationsync",
             @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
+            @"/Library/GPUBundles/NativeAdrenoMetalV2.bundle",
         ]];
     });
     return [allowed containsObject:path];
@@ -1171,12 +1282,15 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
             NSString *mode = item[@"mode"] ?: @"0755";
             NSString *svc = item[@"restart_service"] ?: @"";
+            NSString *kind = item[@"kind"] ?: @"file";
+            BOOL isBundleZip = [kind isEqualToString:@"bundle_zip"];
+            BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
             if (!isAllowedUserlandInstallPath(dstPath)) {
                 errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
                 break;
             }
-            if (!isAllowedUserlandMode(mode)) {
+            if (!isBundleZip && !isAllowedUserlandMode(mode)) {
                 errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
                 break;
             }
@@ -1184,7 +1298,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：服务不在白名单内 (%@)", svc];
                 break;
             }
-            if (!isValidSha256Hex(wantSha)) {
+            if (!isBundleZip && !isValidSha256Hex(wantSha)) {
                 errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 SHA-256 校验值", name];
                 break;
             }
@@ -1197,6 +1311,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：目标路径为符号链接 (%@)", dstPath];
                 break;
             }
+            NSString *dstParent = [dstPath stringByDeletingLastPathComponent];
+            if (lstat(dstParent.fileSystemRepresentation, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
+                errMsg = [NSString stringWithFormat:@"安全拦截：目标父目录为符号链接 (%@)", dstParent];
+                break;
+            }
 
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.userlandInstallButton.title = @"安装中…";
@@ -1206,17 +1325,35 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
             NSData *blob = nil;
             if ([urlStr hasPrefix:@"https://"] || (!isGitHubMode && [urlStr hasPrefix:@"http://"])) {
-                NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]
-                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                 timeoutInterval:20.0];
+                NSURLRequest *req = nil;
+                NSURLSession *dlSession = [NSURLSession sharedSession];
+                BOOL ownSession = NO;
+                if (requiresAuth) {
+                    NSString *pat = loadGitHubPAT();
+                    if (pat.length == 0) {
+                        errMsg = [NSString stringWithFormat:@"下载 %@ 需要配置 GitHub PAT", name];
+                        break;
+                    }
+                    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+                    cfg.timeoutIntervalForRequest = 60.0;
+                    cfg.timeoutIntervalForResource = 180.0;
+                    dlSession = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+                    ownSession = YES;
+                    req = [self githubRequest:urlStr method:@"GET" pat:pat];
+                } else {
+                    req = [NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]
+                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                       timeoutInterval:30.0];
+                }
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 __block NSData *dl = nil;
-                [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                [[dlSession dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
                     NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
                     if (!e && d && hr.statusCode == 200) dl = d;
                     dispatch_semaphore_signal(sem);
                 }] resume];
                 dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (ownSession) [dlSession finishTasksAndInvalidate];
                 blob = dl;
             } else if (!isGitHubMode && [urlStr hasPrefix:@"file://"]) {
                 blob = [NSData dataWithContentsOfURL:[NSURL URLWithString:urlStr]];
@@ -1224,10 +1361,109 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安全拦截：不支持的来源协议 (%@)", name];
                 break;
             }
-            if (!blob || blob.length == 0 || blob.length > (32 * 1024 * 1024)) {
+            NSUInteger maxBytes = isBundleZip ? (64 * 1024 * 1024) : (32 * 1024 * 1024);
+            if (!blob || blob.length == 0 || blob.length > maxBytes) {
                 errMsg = [NSString stringWithFormat:@"下载 %@ 失败或体积异常", name];
                 break;
             }
+
+            if (isBundleZip) {
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.zip", (unsigned long)installedCount]];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu_un", (unsigned long)installedCount]];
+                if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
+                    errMsg = [NSString stringWithFormat:@"暂存 %@ 压缩包失败", name];
+                    break;
+                }
+                if (!runUnzip(zipPath, unDir)) {
+                    errMsg = [NSString stringWithFormat:@"解压 %@ Artifact 失败", name];
+                    break;
+                }
+                NSString *bundleName = [dstPath lastPathComponent];
+                NSString *srcBundle = findDirectoryRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:bundleName];
+                });
+                if (!srcBundle) {
+                    errMsg = [NSString stringWithFormat:@"Artifact 中未找到 %@", bundleName];
+                    break;
+                }
+                NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
+                NSString *srcExec = [srcBundle stringByAppendingPathComponent:execRel];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:srcExec]) {
+                    errMsg = [NSString stringWithFormat:@"%@ 缺少可执行文件", bundleName];
+                    break;
+                }
+                NSString *bundleSha = wantSha;
+                if (!isValidSha256Hex(bundleSha)) {
+                    NSString *shaFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                        return [n hasSuffix:@".sha256"];
+                    });
+                    if (shaFile) {
+                        NSString *shaTxt = [NSString stringWithContentsOfFile:shaFile encoding:NSUTF8StringEncoding error:nil];
+                        bundleSha = parseFirstSha256HexFromText(shaTxt) ?: @"";
+                    }
+                }
+                if (!isValidSha256Hex(bundleSha)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 .sha256 校验文件", name];
+                    break;
+                }
+                NSString *gotExecSha = [sha256OfFile(srcExec) lowercaseString] ?: @"";
+                if (![gotExecSha isEqualToString:bundleSha]) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
+                    break;
+                }
+                if (!verifyAdHocCodeSignature(srcBundle)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
+                    break;
+                }
+
+                NSString *tmpNew = [dstParent stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.new", bundleName]];
+                NSString *tmpOld = [dstParent stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.old", bundleName]];
+                char *mkdirArgs[] = { "-p", (char *)dstParent.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/bin/mkdir", mkdirArgs) != errAuthorizationSuccess) {
+                    errMsg = [NSString stringWithFormat:@"创建目录 %@ 失败", dstParent];
+                    break;
+                }
+                char *rmNewArgs[] = { "-rf", (char *)tmpNew.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
+                char *dittoArgs[] = { (char *)srcBundle.fileSystemRepresentation, (char *)tmpNew.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/ditto", dittoArgs) != errAuthorizationSuccess) {
+                    errMsg = [NSString stringWithFormat:@"拷贝 %@ 到暂存目录失败", name];
+                    break;
+                }
+                char *chownArgs[] = { "-R", "root:wheel", (char *)tmpNew.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/usr/sbin/chown", chownArgs);
+
+                char *rmOldArgs[] = { "-rf", (char *)tmpOld.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                BOOL hadOld = [[NSFileManager defaultManager] fileExistsAtPath:dstPath];
+                if (hadOld) {
+                    char *mvOldArgs[] = { (char *)dstPath.fileSystemRepresentation, (char *)tmpOld.fileSystemRepresentation, NULL };
+                    if (runRootBinary(auth, "/bin/mv", mvOldArgs) != errAuthorizationSuccess) {
+                        (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
+                        errMsg = [NSString stringWithFormat:@"备份旧版 %@ 失败", name];
+                        break;
+                    }
+                }
+                char *mvNewArgs[] = { (char *)tmpNew.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/bin/mv", mvNewArgs) != errAuthorizationSuccess) {
+                    if (hadOld) {
+                        char *restoreArgs[] = { (char *)tmpOld.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/mv", restoreArgs);
+                    }
+                    errMsg = [NSString stringWithFormat:@"替换 %@ 失败（已回滚旧版）", name];
+                    break;
+                }
+                if (hadOld) {
+                    (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                }
+                NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+                if (artId.length > 0 && [dstPath isEqualToString:@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle"]) {
+                    [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedMetalV2ArtifactId"];
+                }
+                installedCount++;
+                continue;
+            }
+
             NSString *tmpPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"ul_%lu.bin", (unsigned long)installedCount]];
             if (![blob writeToFile:tmpPath options:NSDataWritingAtomic error:nil]) {
                 errMsg = [NSString stringWithFormat:@"暂存 %@ 失败", name];
@@ -1341,7 +1577,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 @"• WCN6750 Wi-Fi/蓝牙、内建四扬声器、USB OTG、原生触控/键盘套、Gunyah EL2 虚拟化";
     }
 
-    NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.3.1";
+    NSString *appVer = appBundleVersionString();
     NSString *displayVer = lastVer.length ? lastVer : kver;
 
     const CGFloat sw = 444.0, sh = 472.0, spad = 20.0, scw = sw - spad * 2.0;
@@ -2193,6 +2429,8 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             NSArray *arts = [j isKindOfClass:[NSDictionary class]] ? j[@"artifacts"] : nil;
             NSDictionary *imageArt = nil;
+            NSDictionary *kernelMinArt = nil;
+            NSDictionary *metalArt = nil;
             NSDictionary *manifestArt = nil;
             for (NSDictionary *a in arts) {
                 if ([a[@"expired"] boolValue]) continue;
@@ -2201,18 +2439,48 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     manifestArt = a;
                 } else if ([name containsString:@"ota-image"] || [name hasPrefix:@"images-"] || [name isEqualToString:@"artifacts"]) {
                     if (!imageArt) imageArt = a;
+                } else if ([name isEqualToString:@"uke-kernel-min"] || [name containsString:@"kernel-min"]) {
+                    if (!kernelMinArt) kernelMinArt = a;
+                } else if ([name isEqualToString:@"uke-nativemetal-v2"] || [name containsString:@"nativemetal-v2"]) {
+                    if (!metalArt) metalArt = a;
                 }
             }
+
+            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
+            NSMutableArray<NSDictionary *> *synthUserland = [NSMutableArray array];
+            if (metalArt && [metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
+                [synthUserland addObject:@{
+                    @"name": @"NativeAdrenoMetalV2 驱动",
+                    @"version": [NSString stringWithFormat:@"Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
+                    @"kind": @"bundle_zip",
+                    @"requires_auth": @YES,
+                    @"url": metalArt[@"archive_download_url"] ?: @"",
+                    @"size_bytes": metalArt[@"size_in_bytes"] ?: @0,
+                    @"artifact_id": metalArt[@"id"] ?: @0,
+                    @"install_path": @"/Library/GPUBundles/NativeAdrenoMetalV2.bundle",
+                    @"executable_relpath": @"Contents/MacOS/NativeAdrenoMetalV2",
+                    @"notes": @"来自个人仓库 CI 的 Adreno 732 NativeAdrenoMetalV2.bundle（安装前强制校验 .sha256 与代码签名，安装后新启动应用生效，桌面建议注销或重启生效）。",
+                }];
+            }
+
+            BOOL isKernelMin = NO;
+            if (!imageArt && kernelMinArt) {
+                imageArt = kernelMinArt;
+                isKernelMin = YES;
+            }
+
             if (!imageArt) {
                 self.manifest = nil;
                 self.updateTitle.stringValue = upVer.length ? [NSString stringWithFormat:@"上游 %@（本地产物已过期）", upVer] : @"构建产物已过期或缺失";
                 self.updateSize.stringValue = [NSString stringWithFormat:@"Run #%@ · 可点「云端构建」重新生成", run[@"run_number"]];
                 [self setNotesMarkdown:(upNotes.length ? upNotes : @"点击「云端构建」重新触发你的仓库构建新镜像。")];
                 self.updateButton.enabled = NO;
+                if (synthUserland.count > 0) {
+                    [self evaluateUserlandUpdatesFromManifest:@{ @"userland_updates": synthUserland }];
+                }
                 return;
             }
 
-            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
             NSString *ver = upVer.length ? [NSString stringWithFormat:@"%@ (Run #%@ · %@)", upVer, run[@"run_number"], sha7]
                                          : [NSString stringWithFormat:@"Actions #%@ (%@)", run[@"run_number"], sha7];
             NSString *notes = upNotes.length ? upNotes : (run[@"display_title"] ?: @"来自你个人 GitHub Actions 仓库的最新构建产物。");
@@ -2221,15 +2489,19 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 @"size_bytes": imageArt[@"size_in_bytes"] ?: @0,
                 @"sha256": @"",
                 @"url": imageArt[@"archive_download_url"] ?: @"",
-                @"filename": @"vendor_boot_ota.img",
-                @"partition": @"vendor_boot",
+                @"filename": isKernelMin ? @"kernel.macho" : @"vendor_boot_ota.img",
+                @"partition": isKernelMin ? @"kernel" : @"vendor_boot",
                 @"notes": notes,
                 @"is_zip": @YES,
+                @"is_kernel_min": @(isKernelMin),
                 @"requires_auth": @YES,
                 @"artifact_id": imageArt[@"id"] ?: @0,
                 @"run_id": runId ?: @0,
                 @"head_sha": run[@"head_sha"] ?: @"",
             } mutableCopy];
+            if (synthUserland.count > 0) {
+                synthesized[@"userland_updates"] = synthUserland;
+            }
 
             if (manifestArt) {
                 // Download tiny 1 KB ota-manifest.zip to populate exact sha256/version/notes
@@ -2260,12 +2532,17 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
     NSMutableURLRequest *req = [self githubRequest:urlStr method:@"GET" pat:pat];
     [[s dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        [s finishTasksAndInvalidate];
         NSMutableDictionary *merged = [base mutableCopy];
         if (!err && data.length > 0) {
-            NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"unixnu-ota-manifest-tmp"];
+            NSString *tmpDir = [userStageDir() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"manifest-%@", [[NSUUID UUID] UUIDString]]];
             NSString *zipPath = [tmpDir stringByAppendingPathComponent:@"m.zip"];
             NSString *unDir = [tmpDir stringByAppendingPathComponent:@"u"];
-            [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+            [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:@{NSFilePosixPermissions: @(0700)}
+                                                            error:nil];
             [data writeToFile:zipPath atomically:YES];
             if (runUnzip(zipPath, unDir)) {
                 NSString *mf = findFileRecursive(unDir, ^BOOL(NSString *name) {
@@ -2728,11 +3005,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         __block NSURL *resolvedURL = [NSURL URLWithString:urlStr];
         __block int64_t totalBytes = 0;
         __block BOOL supportsRange = NO;
-        __block NSInteger statusCode = 0;
 
         [[probeSession dataTaskWithRequest:probeReq completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
             NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-            statusCode = hr.statusCode;
             if (!err && hr) {
                 if (hr.URL) resolvedURL = hr.URL;
                 NSString *cr = hr.allHeaderFields[@"Content-Range"] ?: hr.allHeaderFields[@"content-range"];
@@ -2990,6 +3265,8 @@ didFinishDownloadingToURL:(NSURL *)location {
         NSString *expected = [self.manifest[@"sha256"] lowercaseString];
         NSString *errMsg = nil;
 
+        BOOL isKernelMin = [self.manifest[@"is_kernel_min"] boolValue];
+        BOOL extractedKernelOnly = NO;
         if (isZip) {
             NSString *unDir = [stageDir stringByAppendingPathComponent:@"unzipped"];
             if (!runUnzip(dest, unDir)) {
@@ -3014,7 +3291,26 @@ didFinishDownloadingToURL:(NSURL *)location {
                     });
                 }
                 if (!foundImg) {
-                    errMsg = @"Artifact 中未找到 vendor_boot*.img 镜像";
+                    NSString *foundKernel = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                        return [n isEqualToString:@"kernel.macho"];
+                    });
+                    if (foundKernel) {
+                        extractedKernelOnly = YES;
+                        NSString *kshaFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                            return [n isEqualToString:@"kernel.macho.sha256"];
+                        });
+                        if (kshaFile) {
+                            NSString *kshaTxt = [NSString stringWithContentsOfFile:kshaFile encoding:NSUTF8StringEncoding error:nil];
+                            NSString *parsed = parseFirstSha256HexFromText(kshaTxt);
+                            if (parsed.length == 64) expected = parsed;
+                        }
+                        foundImg = foundKernel;
+                    }
+                }
+                if (!foundImg) {
+                    errMsg = isKernelMin
+                        ? @"Artifact 中未找到 kernel.macho（构建可能未完成预链接）"
+                        : @"Artifact 中未找到 vendor_boot*.img 或 kernel.macho";
                 } else {
                     NSString *finalImg = [stageDir stringByAppendingPathComponent:[foundImg lastPathComponent]];
                     [fm removeItemAtPath:finalImg error:nil];
@@ -3048,6 +3344,18 @@ didFinishDownloadingToURL:(NSURL *)location {
                 self.progressLabel.textColor = [NSColor systemRedColor];
                 self.progressLabel.stringValue = @"SHA-256 校验失败";
                 [self updateMenuBarBadge:@"" detail:@"状态：SHA-256 校验失败"];
+                return;
+            }
+            if (extractedKernelOnly || isKernelMin) {
+                [self releaseAuthRef];
+                self.progressBar.doubleValue = 100.0;
+                self.updateButton.title = @"已暂存";
+                self.updateButton.enabled = NO;
+                self.progressLabel.textColor = [NSColor systemGreenColor];
+                self.progressLabel.stringValue = [NSString stringWithFormat:@"✓ kernel.macho 校验通过并已暂存 (%@)", [imgPath lastPathComponent]];
+                [self updateMenuBarBadge:@"" detail:@"状态：kernel.macho 已校验暂存"];
+                [self postNotification:@"UniXNU 内核组件已下载"
+                                  body:@"kernel.macho SHA-256 校验通过并已暂存（组件包模式，未写入分区）。"];
                 return;
             }
             if (self.dryRunSwitch.state == NSControlStateValueOn || !kernelSupportsOtaFlash() || !self.authRef) {

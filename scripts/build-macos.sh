@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-0.3.4}"
-BUILD_NUM="${2:-7}"
+VERSION="${1:-0.3.5}"
+BUILD_NUM="${2:-8}"
 OUT_DIR="$ROOT/build"
 APP="$OUT_DIR/UniXNU Updater.app"
 BIN="$APP/Contents/MacOS/UniXNUUpdater"

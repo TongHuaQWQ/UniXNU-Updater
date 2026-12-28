@@ -1055,6 +1055,19 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     self.cfgCardBox.frame = NSMakeRect(pad, 54.0, cw, 134.0);
 }
 
+static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *rel = (execRel.length > 0) ? execRel : @"Contents/MacOS/NativeAdrenoMetalV2";
+    NSArray<NSString *> *candidates = @[
+        [@"/System/Library/Extensions/NativeAdrenoMetalV2.bundle" stringByAppendingPathComponent:rel],
+        [@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle" stringByAppendingPathComponent:rel],
+    ];
+    for (NSString *p in candidates) {
+        if ([fm fileExistsAtPath:p]) return p;
+    }
+    return nil;
+}
+
 - (void)evaluateUserlandUpdatesFromManifest:(NSDictionary *)json {
     NSArray *items = [json[@"userland_updates"] isKindOfClass:[NSArray class]] ? json[@"userland_updates"] : nil;
     if (items.count == 0) {
@@ -1074,9 +1087,18 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
             NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
             NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
             NSString *execRel = item[@"executable_relpath"] ?: @"Contents/MacOS/NativeAdrenoMetalV2";
+            // 1. Compare against currently loaded system GPU bundle first
+            if (wantSha.length == 64) {
+                NSString *sysExec = activeSystemMetalV2ExecPath(execRel);
+                if (sysExec) {
+                    NSString *sysSha = [[sha256OfFile(sysExec) lowercaseString] ?: @"" copy];
+                    if ([sysSha isEqualToString:wantSha]) continue; // Already running this exact GPU driver
+                }
+            }
+            // 2. Compare against already verified & staged bundle
             NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
             BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
-            if (bundlePresent && artId.length > 0 && [artId isEqualToString:stagedArtId]) {
+            if (bundlePresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:stagedArtId]) {
                 continue; // Already downloaded, verified, and staged this exact artifact
             }
             if (bundlePresent && wantSha.length == 64) {
@@ -1137,7 +1159,12 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [md appendFormat:@"### %@ (%@)\n", name, ver];
         if (isStage) {
             NSString *bname = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
-            [md appendFormat:@"- 暂存路径：`%@`\n", [userStageDir() stringByAppendingPathComponent:bname]];
+            NSString *sysExec = activeSystemMetalV2ExecPath(item[@"executable_relpath"]);
+            NSString *sysSha = sysExec ? [sha256OfFile(sysExec) lowercaseString] : nil;
+            if (sysExec && sysSha.length >= 12) {
+                [md appendFormat:@"- 当前系统已加载：`%@` (`%@…`)\n", [sysExec stringByDeletingLastPathComponent], [sysSha substringToIndex:12]];
+            }
+            [md appendFormat:@"- 校验暂存路径：`%@`\n", [userStageDir() stringByAppendingPathComponent:bname]];
         } else {
             [md appendFormat:@"- 安装路径：`%@`\n", path];
         }
@@ -2748,6 +2775,26 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 - (void)applyManifest:(NSDictionary *)json notify:(BOOL)shouldNotify {
     self.manifest = json;
     [self evaluateUserlandUpdatesFromManifest:json];
+    NSString *urlStr = [json[@"url"] isKindOfClass:[NSString class]] ? json[@"url"] : @"";
+    if (urlStr.length == 0) {
+        self.progressBar.hidden = YES;
+        self.updateButton.title = @"已是最新";
+        self.updateButton.enabled = NO;
+        if (self.pendingUserlandUpdates.count > 0) {
+            self.updateTitle.stringValue = @"系统镜像已是最新";
+            self.updateSize.stringValue = @"下方有可用的组件 / GPU 驱动更新";
+            [self setNotesMarkdown:(json[@"notes"] ?: @"当前仅推送组件更新，请在下方「其他可用更新」卡片中操作。")];
+            self.progressLabel.textColor = [NSColor systemBlueColor];
+            self.progressLabel.stringValue = [NSString stringWithFormat:@"发现 %lu 项可用组件更新", (unsigned long)self.pendingUserlandUpdates.count];
+        } else {
+            self.updateTitle.stringValue = @"你的 UniXNU 已是最新";
+            self.updateSize.stringValue = @"系统镜像与组件均已是最新";
+            [self setNotesMarkdown:(json[@"notes"] ?: @"未检测到新的系统镜像或组件更新。")];
+            self.progressLabel.textColor = [NSColor systemGreenColor];
+            self.progressLabel.stringValue = @"✓ 已是最新版本";
+        }
+        return;
+    }
     NSString *ver = json[@"version"] ?: @"OTA";
     double mb = [json[@"size_bytes"] doubleValue] / 1048576.0;
     NSString *sha = [json[@"sha256"] lowercaseString] ?: @"";

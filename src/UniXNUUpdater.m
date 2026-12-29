@@ -94,6 +94,10 @@ static void resolveUserlandCategoryVisual(NSDictionary *item, BOOL multi, NSImag
             symName = @"arrow.down.app.fill";
             tint = [NSColor systemBlueColor];
             label = @"软件更新";
+        } else if ([cat isEqualToString:@"uefi"] || [kind isEqualToString:@"uefi_boot_zip"] || [name containsString:@"uefi"]) {
+            symName = @"memorychip.fill";
+            tint = [NSColor systemBlueColor];
+            label = @"UEFI 固件";
         } else if ([cat isEqualToString:@"vulkan"] || [path containsString:@"libvulkan_"] || [path containsString:@"turnip"] ||
                    [name containsString:@"turnip"] || [name containsString:@"vulkan"]) {
             symName = @"flame.fill";
@@ -1185,6 +1189,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
+@property (assign) BOOL           localChannelUnlocked;
 @property (assign) BOOL           userlandBusy;
 @property (strong) NSTextField   *configExpiryField;
 @property (strong) NSTextField   *slotStatusLabel;
@@ -1264,10 +1269,14 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 
 - (void)parseArgs {
     self.manifestSource = kDefaultManifestPath;
+    self.localChannelUnlocked = NO;
     NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
-    for (NSUInteger i = 1; i + 1 < args.count; i++) {
-        if ([args[i] isEqualToString:@"--manifest"]) {
+    for (NSUInteger i = 1; i < args.count; i++) {
+        if ([args[i] isEqualToString:@"--allow-local-dev"]) {
+            self.localChannelUnlocked = YES;
+        } else if ([args[i] isEqualToString:@"--manifest"] && i + 1 < args.count) {
             self.manifestSource = args[i + 1];
+            i++;
         }
     }
 }
@@ -1339,6 +1348,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 }
 
 - (BOOL)isGitHubChannelSelected {
+    if (!self.localChannelUnlocked) return YES;
     return self.channelPopup.indexOfSelectedItem == 1;
 }
 
@@ -1676,10 +1686,17 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 
     self.channelPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(cw - 266, 97, 190, 24) pullsDown:NO];
     self.channelPopup.controlSize = NSControlSizeSmall;
-    [self.channelPopup addItemsWithTitles:@[@"本地局域网源", @"GitHub Actions (个人仓库)"]];
-    NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
-    if (savedCh == 1 && [self ghUserRepo].length > 0) {
+    self.channelPopup.autoenablesItems = NO;
+    [self.channelPopup addItemsWithTitles:@[
+        self.localChannelUnlocked ? @"本地局域网源 (开发)" : @"本地局域网源 (已锁定)",
+        @"GitHub Actions (个人仓库)"
+    ]];
+    if (!self.localChannelUnlocked) {
+        [self.channelPopup itemAtIndex:0].enabled = NO;
         [self.channelPopup selectItemAtIndex:1];
+    } else {
+        NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
+        [self.channelPopup selectItemAtIndex:(savedCh == 0 ? 0 : 1)];
     }
     self.channelPopup.target = self;
     self.channelPopup.action = @selector(channelChanged:);
@@ -1836,6 +1853,12 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             NSString *remoteVer = item[@"version"] ?: @"";
             if (remoteVer.length == 0 || compareSemVer(remoteVer, appBundleVersionString()) != NSOrderedDescending) {
                 continue; // Already running same or newer UniXNU Updater
+            }
+        } else if ([kind isEqualToString:@"uefi_boot_zip"]) {
+            NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+            NSString *flashedUefiId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedUefiArtifactId"] ?: @"";
+            if (artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:flashedUefiId]) {
+                continue; // Already flashed/staged this exact UEFI artifact
             }
         } else if ([kind isEqualToString:@"auth_store_zip"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
@@ -2342,9 +2365,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
             BOOL isAppSelfUpdate = [kind isEqualToString:@"app_self_update"];
             BOOL isAuthStoreZip = [kind isEqualToString:@"auth_store_zip"];
+            BOOL isUefiBootZip = [kind isEqualToString:@"uefi_boot_zip"];
             BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
-            if (!isBundleStage && !isAuthStoreZip) {
+            if (!isBundleStage && !isAuthStoreZip && !isUefiBootZip) {
                 if (!isAllowedUserlandInstallPath(dstPath)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
                     break;
@@ -2420,6 +2444,85 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             if (!blob || blob.length == 0 || blob.length > maxBytes) {
                 errMsg = [NSString stringWithFormat:@"下载 %@ 失败或体积异常", name];
                 break;
+            }
+
+            if (isUefiBootZip) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"uefi_%lu.zip", (unsigned long)(installedCount + stagedCount)]];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"uefi_%lu_un", (unsigned long)(installedCount + stagedCount)]];
+                if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
+                    errMsg = @"暂存 UEFI 压缩包失败";
+                    break;
+                }
+                if (!runUnzip(zipPath, unDir)) {
+                    errMsg = @"解压 UEFI Artifact 失败";
+                    break;
+                }
+                NSString *srcBoot = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    NSString *low = [n lowercaseString];
+                    return ([low hasPrefix:@"boot"] && [low hasSuffix:@".img"]);
+                });
+                if (!srcBoot) {
+                    errMsg = @"安全拦截：UEFI Artifact 中未找到 boot*.img";
+                    break;
+                }
+                NSFileHandle *bfh = [NSFileHandle fileHandleForReadingAtPath:srcBoot];
+                NSData *bhead = [bfh readDataOfLength:8];
+                unsigned long long bsz = [bfh seekToEndOfFile];
+                [bfh closeFile];
+                if (bhead.length < 8 || memcmp(bhead.bytes, "ANDROID!", 8) != 0 ||
+                    bsz < (256ULL * 1024ULL) || bsz > (64ULL * 1024ULL * 1024ULL)) {
+                    errMsg = @"安全拦截：UEFI 镜像不是合法 ANDROID! boot.img";
+                    break;
+                }
+                NSString *gotSha = [sha256OfFile(srcBoot) lowercaseString] ?: @"";
+                NSString *shaFile = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [[n lowercaseString] hasSuffix:@".sha256"];
+                });
+                if (shaFile) {
+                    NSString *shaTxt = [NSString stringWithContentsOfFile:shaFile encoding:NSUTF8StringEncoding error:nil];
+                    NSString *expSha = parseFirstSha256HexFromText(shaTxt);
+                    if (isValidSha256Hex(expSha) && ![gotSha isEqualToString:expSha]) {
+                        errMsg = @"安全拦截：UEFI 镜像 SHA-256 校验不匹配";
+                        break;
+                    }
+                }
+                NSString *outRoot = userStageDir();
+                [fm createDirectoryAtPath:outRoot
+              withIntermediateDirectories:YES
+                               attributes:@{NSFilePosixPermissions: @(0700)}
+                                    error:nil];
+                NSString *stagedBoot = [outRoot stringByAppendingPathComponent:[srcBoot lastPathComponent]];
+                [fm removeItemAtPath:stagedBoot error:nil];
+                if (![fm moveItemAtPath:srcBoot toPath:stagedBoot error:nil]) {
+                    errMsg = @"暂存 UEFI 镜像失败";
+                    break;
+                }
+                NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+                if (artId.length > 0) {
+                    [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedUefiArtifactId"];
+                }
+                if (auth && kernelSupportsOtaFlash() && self.dryRunSwitch.state == NSControlStateValueOff) {
+                    AuthorizationRef handoffAuth = auth;
+                    auth = NULL;
+                    [completedItems addObject:item];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.userlandBusy = NO;
+                        [self releaseAuthRef];
+                        self.authRef = handoffAuth;
+                        NSMutableDictionary *bootMf = [self.manifest mutableCopy] ?: [NSMutableDictionary dictionary];
+                        bootMf[@"partition"] = @"boot";
+                        bootMf[@"version"] = item[@"version"] ?: @"UEFI";
+                        bootMf[@"notes"] = item[@"notes"] ?: @"UEFI 统一 16K 固件成对安全更新";
+                        self.manifest = bootMf;
+                        [self flashInactiveSlotWithPath:stagedBoot sha256:gotSha];
+                    });
+                    [fm removeItemAtPath:stageDir error:nil];
+                    return;
+                }
+                stagedCount++;
+                [completedItems addObject:item];
+                continue;
             }
 
             if (isAuthStoreZip) {
@@ -3368,6 +3471,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)channelChanged:(id)sender {
+    if (!self.localChannelUnlocked && self.channelPopup.indexOfSelectedItem != 1) {
+        [self.channelPopup selectItemAtIndex:1];
+        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+        self.progressLabel.stringValue = @"本地局域网通道已默认锁定，仅使用 GitHub Actions OTA";
+        return;
+    }
     [[NSUserDefaults standardUserDefaults] setInteger:self.channelPopup.indexOfSelectedItem forKey:@"otaChannelIndex"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self updateChannelUI];
@@ -4050,7 +4159,64 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 [self fetchStandaloneNativeMetalV2ForRepo:repo pat:pat existingUserland:synthUserland];
             }
             [self fetchStandaloneAppleAuthStoreForRepo:repo pat:pat existingUserland:synthUserland];
+            [self fetchStandaloneUefiForRepo:repo pat:pat existingUserland:synthUserland];
         });
+    }] resume];
+}
+
+- (void)fetchStandaloneUefiForRepo:(NSString *)repo
+                               pat:(NSString *)pat
+                  existingUserland:(NSArray<NSDictionary *> *)existing {
+    if (!repo.length) return;
+    NSString *runsUrl = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/actions/workflows/build-uefi.yml/runs?status=success&per_page=1",
+        repo];
+    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
+        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
+        NSNumber *runId = run[@"id"];
+        if (!runId) return;
+
+        NSString *artUrl = [NSString stringWithFormat:
+            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
+        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
+            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
+            if (aerr || !ad || ahr.statusCode != 200) return;
+            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+            NSDictionary *uefiArt = nil;
+            for (NSDictionary *a in arts) {
+                if ([a[@"expired"] boolValue]) continue;
+                NSString *name = [a[@"name"] lowercaseString] ?: @"";
+                if ([name isEqualToString:@"uke-uefi"] || [name containsString:@"uefi"] || [name hasPrefix:@"boot-uke"]) {
+                    uefiArt = a; break;
+                }
+            }
+            if (!uefiArt || ![uefiArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
+            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
+            NSDictionary *uefiItem = @{
+                @"id": @"uke-uefi",
+                @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
+                @"category": @"uefi",
+                @"version": [NSString stringWithFormat:@"UEFI Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
+                @"kind": @"uefi_boot_zip",
+                @"requires_auth": @YES,
+                @"url": uefiArt[@"archive_download_url"] ?: @"",
+                @"size_bytes": uefiArt[@"size_in_bytes"] ?: @0,
+                @"artifact_id": uefiArt[@"id"] ?: @0,
+                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                    ? @"来自 build-uefi.yml：自动先成对同步活动槽 vendor_boot 至备用槽，再将新 UEFI 写入备用 boot 槽并回读校验，双分区全绿后原子切槽。"
+                    : @"来自 build-uefi.yml：下载并校验 ANDROID! UEFI 镜像与 SHA-256 后暂存。",
+            };
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self mergeStandaloneUserlandItem:uefiItem baseUserland:existing];
+            });
+        }] resume];
     }] resume];
 }
 

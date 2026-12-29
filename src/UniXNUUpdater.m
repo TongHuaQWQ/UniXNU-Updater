@@ -1863,10 +1863,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         } else if ([kind isEqualToString:@"auth_store_zip"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreArtifactId"] ?: @"";
-            BOOL bothPresent = [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
-                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"];
-            if (bothPresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:installedArtId]) {
-                continue; // Already installed this exact AppleAuthStore artifact
+            BOOL allPresent = [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
+            if (allPresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:installedArtId]) {
+                continue; // Already installed this exact AppleAuthStore artifact (dylib + anisetted + sapd)
             }
         } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];

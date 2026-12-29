@@ -2553,6 +2553,15 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSString *srcDaemon = findFileRecursive(unDir, ^BOOL(NSString *n) {
                     return [n isEqualToString:@"unixnu-anisetted"];
                 });
+                NSString *srcSapd = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"unixnu-sapd"];
+                });
+                NSString *srcFetchFp = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"fetch-fp-engines.py"];
+                });
+                NSString *srcExtractFp = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"extract-fp-engines.py"];
+                });
                 if (!srcDylib || !srcDaemon) {
                     errMsg = @"安全拦截：AppleAuthStore Artifact 缺少 dylib 或 unixnu-anisetted";
                     break;
@@ -2567,7 +2576,8 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     }
                 }
                 NSMutableArray<NSString *> *verifiedCdhashes = [NSMutableArray array];
-                NSArray<NSString *> *checkPaths = @[srcDylib, srcDaemon];
+                NSMutableArray<NSString *> *checkPaths = [NSMutableArray arrayWithObjects:srcDylib, srcDaemon, nil];
+                if (srcSapd) [checkPaths addObject:srcSapd];
                 BOOL verifyFailed = NO;
                 for (NSString *cp in checkPaths) {
                     NSString *base = [cp lastPathComponent];
@@ -2660,6 +2670,73 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
                 char *bootstrapArgs[] = { "bootstrap", "system", (char *)dstPlist.fileSystemRepresentation, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", bootstrapArgs);
+
+                // Optional on-device FairPlay Mescal daemon (unixnu-sapd on 127.0.0.1:8099) for App Store
+                if (srcSapd) {
+                    NSString *dstSapd = @"/usr/local/bin/unixnu-sapd";
+                    NSString *dstSapdPlist = @"/Library/LaunchDaemons/org.unixnu.sapd.plist";
+                    NSString *fpEnginesDir = @"/private/var/db/unixnu-auth/fp-engines";
+                    char *mkFpArgs[] = { "-p", (char *)fpEnginesDir.fileSystemRepresentation, "/private/var/db/unixnu-auth/adi", NULL };
+                    (void)runRootBinary(auth, "/bin/mkdir", mkFpArgs);
+
+                    char *instSapdArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcSapd.fileSystemRepresentation, (char *)dstSapd.fileSystemRepresentation, NULL };
+                    if (runRootBinary(auth, "/usr/bin/install", instSapdArgs) != errAuthorizationSuccess) {
+                        errMsg = @"安装 unixnu-sapd 失败";
+                        break;
+                    }
+                    if (srcFetchFp && srcExtractFp) {
+                        NSString *dstFetch = [authDir stringByAppendingPathComponent:@"fetch-fp-engines.py"];
+                        NSString *dstExtract = [authDir stringByAppendingPathComponent:@"extract-fp-engines.py"];
+                        char *instFetchArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcFetchFp.fileSystemRepresentation, (char *)dstFetch.fileSystemRepresentation, NULL };
+                        char *instExtArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcExtractFp.fileSystemRepresentation, (char *)dstExtract.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instFetchArgs);
+                        (void)runRootBinary(auth, "/usr/bin/install", instExtArgs);
+
+                        BOOL hasFp = [fm fileExistsAtPath:[fpEnginesDir stringByAppendingPathComponent:@"libCoreFP.so"]] &&
+                                     [fm fileExistsAtPath:[fpEnginesDir stringByAppendingPathComponent:@"libstoreapi.so"]];
+                        if (!hasFp) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                self.progressLabel.stringValue = @"正在从苹果官方渠道拉取 FairPlay 引擎（App Store Mescal）…";
+                            });
+                            char *pyFetchArgs[] = { (char *)dstFetch.fileSystemRepresentation, "--output", (char *)fpEnginesDir.fileSystemRepresentation, NULL };
+                            (void)runRootBinary(auth, "/usr/bin/python3", pyFetchArgs);
+                        }
+                    }
+                    NSString *sapdPlistContent =
+                        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                        @"<plist version=\"1.0\">\n"
+                        @"<dict>\n"
+                        @"  <key>Label</key>\n"
+                        @"  <string>org.unixnu.sapd</string>\n"
+                        @"  <key>ProgramArguments</key>\n"
+                        @"  <array>\n"
+                        @"    <string>/usr/local/bin/unixnu-sapd</string>\n"
+                        @"    <string>--lib-dir</string>\n"
+                        @"    <string>/private/var/db/unixnu-auth/fp-engines</string>\n"
+                        @"    <string>--state-dir</string>\n"
+                        @"    <string>/private/var/db/unixnu-auth/adi</string>\n"
+                        @"    <string>--port</string>\n"
+                        @"    <string>8099</string>\n"
+                        @"  </array>\n"
+                        @"  <key>RunAtLoad</key>\n"
+                        @"  <true/>\n"
+                        @"  <key>KeepAlive</key>\n"
+                        @"  <true/>\n"
+                        @"  <key>ThrottleInterval</key>\n"
+                        @"  <integer>5</integer>\n"
+                        @"</dict>\n"
+                        @"</plist>\n";
+                    NSString *tmpSapdPlist = [stageDir stringByAppendingPathComponent:@"org.unixnu.sapd.plist"];
+                    if ([sapdPlistContent writeToFile:tmpSapdPlist atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                        char *bootoutSapdArgs[] = { "bootout", "system/org.unixnu.sapd", NULL };
+                        (void)runRootBinary(auth, "/bin/launchctl", bootoutSapdArgs);
+                        char *instSapdPlistArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpSapdPlist.fileSystemRepresentation, (char *)dstSapdPlist.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instSapdPlistArgs);
+                        char *bootSapdArgs[] = { "bootstrap", "system", (char *)dstSapdPlist.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/launchctl", bootSapdArgs);
+                    }
+                }
 
                 // Anti-duplication Lock 3 & Anti-drop: update persistent trust-registry.json by component key
                 NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];

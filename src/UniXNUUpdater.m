@@ -1882,11 +1882,12 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
                     if ([sysSha isEqualToString:wantSha]) continue; // Already running this exact GPU driver
                 }
             }
-            // 2. Compare against already verified & staged bundle
+            // 2. Compare against already verified & staged (or installed system) bundle
             NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
             BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
-            if (bundlePresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:stagedArtId]) {
-                continue; // Already downloaded, verified, and staged this exact artifact
+            BOOL sysPresent = (activeSystemMetalV2ExecPath(execRel) != nil);
+            if ((bundlePresent || sysPresent) && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:stagedArtId]) {
+                continue; // Already downloaded, verified, and staged/installed this exact artifact
             }
             if (bundlePresent && wantSha.length == 64) {
                 NSString *diskSha = [[sha256OfFile(stagedExec) lowercaseString] ?: @"" copy];

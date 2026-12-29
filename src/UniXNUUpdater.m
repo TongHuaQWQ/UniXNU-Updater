@@ -18,7 +18,8 @@
 static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
 static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
 static NSString *const kUpdaterSelfRepo     = @"TongHuaQWQ/UniXNU-Updater";
-static NSString *const kDefaultWorkflowFile = @"build-kernel-min.yml";
+static NSString *const kDefaultWorkflowFile = @"build-kernel-linux.yml";
+static NSString *const kTrustRegistryPath   = @"/Library/Application Support/UniXNUUpdater/trust-registry.json";
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
 
@@ -1183,6 +1184,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSTextField   *userlandSheetSummaryLabel;
 @property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
+@property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
 @property (assign) BOOL           userlandBusy;
 @property (strong) NSTextField   *configExpiryField;
 @property (strong) NSTextField   *slotStatusLabel;
@@ -1810,8 +1812,13 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         appendItems(@[self.updaterSelfUpdateItem]);
     }
     appendItems(json[@"userland_updates"]);
-    if ([self isGitHubChannelSelected] && [self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
-        appendItems(self.upstreamChangelogJson[@"userland_updates"]);
+    if ([self isGitHubChannelSelected]) {
+        if (self.standaloneUserlandItems.count > 0) {
+            appendItems(self.standaloneUserlandItems);
+        }
+        if ([self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
+            appendItems(self.upstreamChangelogJson[@"userland_updates"]);
+        }
     }
 
     if (combined.count == 0) {
@@ -1829,6 +1836,14 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             NSString *remoteVer = item[@"version"] ?: @"";
             if (remoteVer.length == 0 || compareSemVer(remoteVer, appBundleVersionString()) != NSOrderedDescending) {
                 continue; // Already running same or newer UniXNU Updater
+            }
+        } else if ([kind isEqualToString:@"auth_store_zip"]) {
+            NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+            NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreArtifactId"] ?: @"";
+            BOOL bothPresent = [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"];
+            if (bothPresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:installedArtId]) {
+                continue; // Already installed this exact AppleAuthStore artifact
             }
         } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
@@ -2181,6 +2196,53 @@ static BOOL isValidSha256Hex(NSString *s) {
     return YES;
 }
 
+static NSString *extractCodeSignCDHash40(NSString *path) {
+    if (path.length == 0) return nil;
+    NSTask *t = [[NSTask alloc] init];
+    t.launchPath = @"/usr/bin/codesign";
+    t.arguments = @[@"-dvvv", path];
+    NSPipe *outP = [NSPipe pipe];
+    NSPipe *errP = [NSPipe pipe];
+    t.standardOutput = outP;
+    t.standardError = errP;
+    @try {
+        [t launch];
+        NSData *od = [[outP fileHandleForReading] readDataToEndOfFile];
+        NSData *ed = [[errP fileHandleForReading] readDataToEndOfFile];
+        [t waitUntilExit];
+        if (t.terminationStatus != 0) return nil;
+        NSString *txt = [NSString stringWithFormat:@"%@\n%@",
+                         [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] ?: @"",
+                         [[NSString alloc] initWithData:od encoding:NSUTF8StringEncoding] ?: @""];
+        for (NSString *line in [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            if ([line hasPrefix:@"CDHash="]) {
+                NSString *hex = [[[line substringFromIndex:7] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+                if (hex.length == 40) {
+                    BOOL ok = YES;
+                    for (NSUInteger i = 0; i < 40; i++) {
+                        unichar c = [hex characterAtIndex:i];
+                        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { ok = NO; break; }
+                    }
+                    if (ok) return hex;
+                }
+            }
+        }
+        return nil;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+static BOOL isValidCDHash40(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length != 40) return NO;
+    NSString *low = [s lowercaseString];
+    for (NSUInteger i = 0; i < 40; i++) {
+        unichar c = [low characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return NO;
+    }
+    return YES;
+}
+
 static BOOL verifyAdHocCodeSignature(NSString *path) {
     NSTask *t = [[NSTask alloc] init];
     t.launchPath = @"/usr/bin/codesign";
@@ -2224,6 +2286,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     BOOL needsRootAuth = NO;
     for (NSDictionary *item in items) {
         if (![item[@"kind"] isEqualToString:@"bundle_stage"]) { needsRootAuth = YES; break; }
+        if (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
+            self.dryRunSwitch.state == NSControlStateValueOff) {
+            needsRootAuth = YES; break;
+        }
     }
     self.userlandBusy = YES;
     self.userlandInstallButton.enabled = NO;
@@ -2275,9 +2341,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *kind = item[@"kind"] ?: @"file";
             BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
             BOOL isAppSelfUpdate = [kind isEqualToString:@"app_self_update"];
+            BOOL isAuthStoreZip = [kind isEqualToString:@"auth_store_zip"];
             BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
-            if (!isBundleStage) {
+            if (!isBundleStage && !isAuthStoreZip) {
                 if (!isAllowedUserlandInstallPath(dstPath)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
                     break;
@@ -2353,6 +2420,183 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             if (!blob || blob.length == 0 || blob.length > maxBytes) {
                 errMsg = [NSString stringWithFormat:@"下载 %@ 失败或体积异常", name];
                 break;
+            }
+
+            if (isAuthStoreZip) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"auth_%lu.zip", (unsigned long)(installedCount + stagedCount)]];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:[NSString stringWithFormat:@"auth_%lu_un", (unsigned long)(installedCount + stagedCount)]];
+                if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
+                    errMsg = @"暂存 AppleAuthStore 压缩包失败";
+                    break;
+                }
+                if (!runUnzip(zipPath, unDir)) {
+                    errMsg = @"解压 AppleAuthStore Artifact 失败";
+                    break;
+                }
+                NSString *mfPath = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"manifest.json"];
+                });
+                NSData *mfData = mfPath ? [NSData dataWithContentsOfFile:mfPath] : nil;
+                NSDictionary *mf = mfData ? [NSJSONSerialization JSONObjectWithData:mfData options:0 error:nil] : nil;
+                if (![mf isKindOfClass:[NSDictionary class]] || ![[mf[@"component"] description] isEqualToString:@"apple-auth-store"]) {
+                    errMsg = @"安全拦截：AppleAuthStore Artifact 缺少合法 manifest.json";
+                    break;
+                }
+                NSString *srcDylib = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"libunixnu_apple_auth_store.dylib"];
+                });
+                NSString *srcDaemon = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"unixnu-anisetted"];
+                });
+                if (!srcDylib || !srcDaemon) {
+                    errMsg = @"安全拦截：AppleAuthStore Artifact 缺少 dylib 或 unixnu-anisetted";
+                    break;
+                }
+
+                // Verify SHA-256, ARM64 Mach-O header, strict codesign, and 40-hex CDHash for every file
+                NSArray *mfFiles = [mf[@"files"] isKindOfClass:[NSArray class]] ? mf[@"files"] : @[];
+                NSMutableDictionary<NSString *, NSDictionary *> *mfByBase = [NSMutableDictionary dictionary];
+                for (NSDictionary *fe in mfFiles) {
+                    if ([fe isKindOfClass:[NSDictionary class]] && [fe[@"path"] isKindOfClass:[NSString class]]) {
+                        mfByBase[[fe[@"path"] lastPathComponent]] = fe;
+                    }
+                }
+                NSMutableArray<NSString *> *verifiedCdhashes = [NSMutableArray array];
+                NSArray<NSString *> *checkPaths = @[srcDylib, srcDaemon];
+                BOOL verifyFailed = NO;
+                for (NSString *cp in checkPaths) {
+                    NSString *base = [cp lastPathComponent];
+                    NSDictionary *fe = mfByBase[base];
+                    NSString *expSha = [fe[@"sha256"] lowercaseString] ?: @"";
+                    NSString *expCdh = [fe[@"cdhash"] lowercaseString] ?: @"";
+                    if (!isValidSha256Hex(expSha) || !isValidCDHash40(expCdh)) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少合法 SHA-256 或 CDHash", base];
+                        verifyFailed = YES; break;
+                    }
+                    NSString *gotSha = [sha256OfFile(cp) lowercaseString] ?: @"";
+                    if (![gotSha isEqualToString:expSha]) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", base];
+                        verifyFailed = YES; break;
+                    }
+                    NSString *machoErr = nil;
+                    if (!verifyArm64MachOHeader(cp, &machoErr)) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ 二进制格式异常（%@）", base, machoErr ?: @"非法"];
+                        verifyFailed = YES; break;
+                    }
+                    if (!verifyAdHocCodeSignature(cp)) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", base];
+                        verifyFailed = YES; break;
+                    }
+                    NSString *gotCdh = extractCodeSignCDHash40(cp);
+                    if (![gotCdh isEqualToString:expCdh]) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ CDHash 校验不匹配", base];
+                        verifyFailed = YES; break;
+                    }
+                    [verifiedCdhashes addObject:gotCdh];
+                }
+                if (verifyFailed) break;
+
+                // Anti-duplication Lock 1: stop & clean mutually exclusive legacy anisetted plist
+                char *bootoutOldArgs[] = { "bootout", "system/com.uke.anisetted", NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", bootoutOldArgs);
+                char *rmOldPlistArgs[] = { "-f", "/Library/LaunchDaemons/com.uke.anisetted.plist", NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmOldPlistArgs);
+
+                // Anti-duplication Lock 2: fixed persistent Data-volume paths + single LaunchDaemon
+                NSString *authDir = @"/Library/Application Support/UniXNU/AppleAuthStore";
+                NSString *dstDylib = [authDir stringByAppendingPathComponent:@"libunixnu_apple_auth_store.dylib"];
+                NSString *dstDaemon = @"/usr/local/bin/unixnu-anisetted";
+                NSString *dstPlist = @"/Library/LaunchDaemons/org.unixnu.anisetted.plist";
+
+                char *mkAuthDirArgs[] = { "-p", (char *)authDir.fileSystemRepresentation, "/usr/local/bin", "/Library/Application Support/UniXNUUpdater", NULL };
+                if (runRootBinary(auth, "/bin/mkdir", mkAuthDirArgs) != errAuthorizationSuccess) {
+                    errMsg = @"创建 AppleAuthStore 持久化目录失败";
+                    break;
+                }
+                char *instDylibArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcDylib.fileSystemRepresentation, (char *)dstDylib.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/install", instDylibArgs) != errAuthorizationSuccess) {
+                    errMsg = @"安装 libunixnu_apple_auth_store.dylib 失败";
+                    break;
+                }
+                char *instDaemonArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcDaemon.fileSystemRepresentation, (char *)dstDaemon.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/install", instDaemonArgs) != errAuthorizationSuccess) {
+                    errMsg = @"安装 unixnu-anisetted 失败";
+                    break;
+                }
+
+                NSString *plistContent =
+                    @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                    @"<plist version=\"1.0\">\n"
+                    @"<dict>\n"
+                    @"  <key>Label</key>\n"
+                    @"  <string>org.unixnu.anisetted</string>\n"
+                    @"  <key>ProgramArguments</key>\n"
+                    @"  <array>\n"
+                    @"    <string>/usr/local/bin/unixnu-anisetted</string>\n"
+                    @"  </array>\n"
+                    @"  <key>RunAtLoad</key>\n"
+                    @"  <true/>\n"
+                    @"  <key>KeepAlive</key>\n"
+                    @"  <true/>\n"
+                    @"</dict>\n"
+                    @"</plist>\n";
+                NSString *tmpPlist = [stageDir stringByAppendingPathComponent:@"org.unixnu.anisetted.plist"];
+                if (![plistContent writeToFile:tmpPlist atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                    errMsg = @"生成 org.unixnu.anisetted.plist 失败";
+                    break;
+                }
+                char *bootoutCurArgs[] = { "bootout", "system/org.unixnu.anisetted", NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", bootoutCurArgs);
+                char *instPlistArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpPlist.fileSystemRepresentation, (char *)dstPlist.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/install", instPlistArgs) != errAuthorizationSuccess) {
+                    errMsg = @"安装 org.unixnu.anisetted.plist 失败";
+                    break;
+                }
+                char *bootstrapArgs[] = { "bootstrap", "system", (char *)dstPlist.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", bootstrapArgs);
+
+                // Anti-duplication Lock 3 & Anti-drop: update persistent trust-registry.json by component key
+                NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];
+                NSData *oldRegData = [NSData dataWithContentsOfFile:kTrustRegistryPath];
+                if (oldRegData) {
+                    NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:oldRegData options:0 error:nil];
+                    if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
+                        reg = [parsed mutableCopy];
+                        reg[@"components"] = [parsed[@"components"] mutableCopy];
+                    }
+                }
+                reg[@"components"][@"apple-auth-store"] = verifiedCdhashes;
+                NSData *newRegData = [NSJSONSerialization dataWithJSONObject:reg options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+                NSString *tmpReg = [stageDir stringByAppendingPathComponent:@"trust-registry.json"];
+                if (newRegData && [newRegData writeToFile:tmpReg atomically:YES]) {
+                    char *instRegArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpReg.fileSystemRepresentation, (char *)kTrustRegistryPath.fileSystemRepresentation, NULL };
+                    (void)runRootBinary(auth, "/usr/bin/install", instRegArgs);
+                }
+
+                NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
+                if (artId.length > 0) {
+                    [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedAuthStoreArtifactId"];
+                }
+
+                if (auth && kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
+                    self.dryRunSwitch.state == NSControlStateValueOff) {
+                    AuthorizationRef handoffAuth = auth;
+                    auth = NULL;
+                    [completedItems addObject:item];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.userlandBusy = NO;
+                        [self releaseAuthRef];
+                        self.authRef = handoffAuth;
+                        [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:nil];
+                    });
+                    [fm removeItemAtPath:stageDir error:nil];
+                    return;
+                }
+                installedCount++;
+                [completedItems addObject:item];
+                continue;
             }
 
             if (isBundleStage) {
@@ -2438,6 +2682,21 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
                 if (artId.length > 0) {
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"stagedMetalV2ArtifactId"];
+                }
+                if (auth && kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
+                    self.dryRunSwitch.state == NSControlStateValueOff) {
+                    // Hand off to Scheme A in-place gpuaddon + trust-registry repack -> inactive slot flash!
+                    AuthorizationRef handoffAuth = auth;
+                    auth = NULL;
+                    [completedItems addObject:item];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.userlandBusy = NO;
+                        [self releaseAuthRef];
+                        self.authRef = handoffAuth;
+                        [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:stagedBundle];
+                    });
+                    [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
+                    return;
                 }
                 stagedCount++;
                 [completedItems addObject:item];
@@ -2935,7 +3194,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     l3.frame = NSMakeRect(0, 190, 142, 18);
     l3.font = [NSFont systemFontOfSize:12.0];
     NSComboBox *fWf = [[NSComboBox alloc] initWithFrame:NSMakeRect(150, 188, 334, 24)];
-    [fWf addItemsWithObjectValues:@[@"build-kernel-min.yml", @"package.yml", @"build-kernel.yml"]];
+    [fWf addItemsWithObjectValues:@[@"build-kernel-linux.yml", @"build-kernel-min.yml", @"package.yml", @"build-kernel.yml"]];
     fWf.stringValue = [self ghWorkflowFile];
 
     NSTextField *lRam = [NSTextField labelWithString:@"内存规格 (RAM SKU):"];
@@ -3786,7 +4045,140 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     self.progressLabel.stringValue = [NSString stringWithFormat:@"新一轮构建 Run #%@ 正在进行中（可先安装当前产物）", activeRun[@"run_number"]];
                 }
             }
+            self.standaloneUserlandItems = [NSMutableArray array];
+            if (!metalArt) {
+                [self fetchStandaloneNativeMetalV2ForRepo:repo pat:pat existingUserland:synthUserland];
+            }
+            [self fetchStandaloneAppleAuthStoreForRepo:repo pat:pat existingUserland:synthUserland];
         });
+    }] resume];
+}
+
+- (void)mergeStandaloneUserlandItem:(NSDictionary *)item baseUserland:(NSArray<NSDictionary *> *)existing {
+    if (!item || ![self isGitHubChannelSelected]) return;
+    if (!self.standaloneUserlandItems) self.standaloneUserlandItems = [NSMutableArray array];
+    NSString *newId = item[@"id"] ?: item[@"name"] ?: @"";
+    for (NSUInteger i = 0; i < self.standaloneUserlandItems.count; i++) {
+        NSString *oldId = self.standaloneUserlandItems[i][@"id"] ?: self.standaloneUserlandItems[i][@"name"] ?: @"";
+        if (newId.length > 0 && [oldId isEqualToString:newId]) {
+            [self.standaloneUserlandItems removeObjectAtIndex:i];
+            break;
+        }
+    }
+    [self.standaloneUserlandItems addObject:item];
+    [self evaluateUserlandUpdatesFromManifest:@{ @"userland_updates": existing ?: @[] }];
+}
+
+- (void)fetchStandaloneAppleAuthStoreForRepo:(NSString *)repo
+                                         pat:(NSString *)pat
+                            existingUserland:(NSArray<NSDictionary *> *)existing {
+    if (!repo.length) return;
+    NSString *runsUrl = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/actions/workflows/build-apple-auth-store.yml/runs?status=success&per_page=1",
+        repo];
+    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
+        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
+        NSNumber *runId = run[@"id"];
+        if (!runId) return;
+
+        NSString *artUrl = [NSString stringWithFormat:
+            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
+        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
+            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
+            if (aerr || !ad || ahr.statusCode != 200) return;
+            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+            NSDictionary *authArt = nil;
+            for (NSDictionary *a in arts) {
+                if ([a[@"expired"] boolValue]) continue;
+                NSString *name = [a[@"name"] lowercaseString] ?: @"";
+                if ([name isEqualToString:@"uke-apple-auth-store"] || [name containsString:@"apple-auth-store"]) {
+                    authArt = a; break;
+                }
+            }
+            if (!authArt || ![authArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
+            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
+            NSDictionary *authItem = @{
+                @"id": @"apple-auth-store",
+                @"name": @"AppleAuthStore 认证组件",
+                @"category": @"sep",
+                @"version": [NSString stringWithFormat:@"Auth Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
+                @"kind": @"auth_store_zip",
+                @"requires_auth": @YES,
+                @"url": authArt[@"archive_download_url"] ?: @"",
+                @"size_bytes": authArt[@"size_in_bytes"] ?: @0,
+                @"artifact_id": authArt[@"id"] ?: @0,
+                @"install_path": @"/usr/local/bin/unixnu-anisetted",
+                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                    ? @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷、自动清理互斥旧服务、写入 trust-registry.json 并在关闭演练模式时同步重合成 vendor_boot TrustCache。"
+                    : @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷并写入 trust-registry.json（待后续内核/GPU 方案 A 封装时自动合成 TrustCache）。",
+            };
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self mergeStandaloneUserlandItem:authItem baseUserland:existing];
+            });
+        }] resume];
+    }] resume];
+}
+
+- (void)fetchStandaloneNativeMetalV2ForRepo:(NSString *)repo
+                                        pat:(NSString *)pat
+                           existingUserland:(NSArray<NSDictionary *> *)existing {
+    if (!repo.length) return;
+    NSString *runsUrl = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/actions/workflows/build-nativemetal-v2.yml/runs?status=success&per_page=1",
+        repo];
+    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
+        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
+        NSNumber *runId = run[@"id"];
+        if (!runId) return;
+
+        NSString *artUrl = [NSString stringWithFormat:
+            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
+        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
+            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
+            if (aerr || !ad || ahr.statusCode != 200) return;
+            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+            NSDictionary *metalArt = nil;
+            for (NSDictionary *a in arts) {
+                if ([a[@"expired"] boolValue]) continue;
+                NSString *name = [a[@"name"] lowercaseString] ?: @"";
+                if ([name isEqualToString:@"uke-nativemetal-v2"] || [name containsString:@"nativemetal-v2"]) {
+                    metalArt = a; break;
+                }
+            }
+            if (!metalArt || ![metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
+            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
+            NSDictionary *gpuItem = @{
+                @"name": @"NativeAdrenoMetalV2 驱动包",
+                @"version": [NSString stringWithFormat:@"GPU Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
+                @"kind": @"bundle_stage",
+                @"requires_auth": @YES,
+                @"url": metalArt[@"archive_download_url"] ?: @"",
+                @"size_bytes": metalArt[@"size_in_bytes"] ?: @0,
+                @"artifact_id": metalArt[@"id"] ?: @0,
+                @"bundle_name": @"NativeAdrenoMetalV2.bundle",
+                @"executable_relpath": @"Contents/MacOS/NativeAdrenoMetalV2",
+                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                    ? @"来自独立工作流 build-nativemetal-v2.yml。关闭演练模式后将自动走方案 A：就地替换 vendor_boot 中的 gpuaddon 并按持久化 trust-registry.json 重合成 trustcache，写入备用槽重启生效（无需重编内核）。"
+                    : @"来自独立工作流 build-nativemetal-v2.yml，当前内核将仅校验并暂存，供后续打包使用。",
+            };
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self mergeStandaloneUserlandItem:gpuItem baseUserland:existing];
+            });
+        }] resume];
     }] resume];
 }
 
@@ -3868,7 +4260,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
         NSString *ramSku = [self effectiveRamSkuForDispatch];
         NSDictionary *inputs = @{};
-        if ([wf isEqualToString:@"build-kernel-min.yml"]) {
+        if ([wf isEqualToString:@"build-kernel-min.yml"] || [wf isEqualToString:@"build-kernel-linux.yml"]) {
             inputs = @{
                 @"defconfig": @"uke-macos_defconfig",
                 @"core_repository": @"TongHuaQWQ/UniXNU",
@@ -4686,7 +5078,7 @@ didFinishDownloadingToURL:(NSURL *)location {
             if (extractedKernelOnly || isKernelMin) {
                 if (self.dryRunSwitch.state == NSControlStateValueOff &&
                     kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() && self.authRef) {
-                    [self repackActiveVendorBootWithKernelPath:imgPath];
+                    [self repackActiveVendorBootWithKernelPath:imgPath gpuBundlePath:nil];
                     return;
                 }
                 [self releaseAuthRef];
@@ -4716,9 +5108,12 @@ didFinishDownloadingToURL:(NSURL *)location {
     });
 }
 
-- (void)repackActiveVendorBootWithKernelPath:(NSString *)kernelPath {
+- (void)repackActiveVendorBootWithKernelPath:(NSString *)kernelPath
+                               gpuBundlePath:(NSString *)gpuBundlePath {
     AuthorizationRef auth = self.authRef;
-    if (!auth || !kernelPath.length) return;
+    if (!auth) return;
+    BOOL isTrustOnly = (!kernelPath.length && !gpuBundlePath.length);
+    BOOL isGpuOnly = (!kernelPath.length && gpuBundlePath.length > 0);
     self.busy = YES;
     self.updateButton.enabled = NO;
     self.updateButton.title = @"封装中…";
@@ -4728,7 +5123,11 @@ didFinishDownloadingToURL:(NSURL *)location {
     self.progressBar.indeterminate = YES;
     [self.progressBar startAnimation:nil];
     self.progressLabel.textColor = [NSColor systemOrangeColor];
-    self.progressLabel.stringValue = @"正在从当前活动槽读取 vendor_boot 并就地替换 kernel.macho…";
+    self.progressLabel.stringValue = isTrustOnly
+        ? @"正在读取活动槽 vendor_boot 并按 trust-registry.json 同步合成 trustcache…"
+        : (isGpuOnly
+            ? @"正在读取活动槽 vendor_boot 并就地替换 NativeAdrenoMetalV2 与 trustcache…"
+            : @"正在从当前活动槽读取 vendor_boot 并就地替换 kernel.macho…");
     [self updateMenuBarSymbol:@"shippingbox" text:@"" detail:@"状态：就地封装 vendor_boot 镜像…"];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4742,6 +5141,7 @@ didFinishDownloadingToURL:(NSURL *)location {
                             error:nil];
         NSString *activeVb = [workDir stringByAppendingPathComponent:@"active_vendor_boot.img"];
         NSString *repackedVb = [stageRoot stringByAppendingPathComponent:@"vendor_boot_repacked.img"];
+        NSString *tmpRegOut = [workDir stringByAppendingPathComponent:@"trust-registry.json"];
         [fm removeItemAtPath:repackedVb error:nil];
 
         NSString *errMsg = nil;
@@ -4760,46 +5160,116 @@ didFinishDownloadingToURL:(NSURL *)location {
             (void)runRootBinary(auth, "/bin/chmod", chmodArgs);
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                self.progressLabel.stringValue = @"正在补齐 FIPS HMAC、LZMA 压缩并替换 payload 内的内核…";
+                self.progressLabel.stringValue = isGpuOnly
+                    ? @"正在重封 NGPUADD2 gpuaddon 并按 trust-registry.json 合成 trustcache…"
+                    : @"正在补齐 FIPS HMAC、LZMA 压缩并同步 trust-registry.json…";
             });
 
             static NSString *const kRepackPy =
-                @"import hashlib,hmac,lzma,os,shutil,struct,subprocess,sys,tempfile\n"
-                @"vb_in,k_in,vb_out=sys.argv[1],sys.argv[2],sys.argv[3]\n"
+                @"import hashlib,hmac,json,lzma,os,re,shutil,struct,subprocess,sys,tempfile,zlib\n"
+                @"vb_in,k_in,gpu_dir,reg_in,reg_out,vb_out=sys.argv[1:7]\n"
+                @"UPD_TC_UUID=b'UNIXNUUPDTRTRUST'\n"
                 @"with open(vb_in,'rb') as f: hdr=f.read(4096)\n"
                 @"magic,ver,ps,_,_,vram_sz=struct.unpack_from('<8sIIIII',hdr,0)\n"
                 @"if magic!=b'VNDRBOOT' or ver!=4 or ps!=4096 or vram_sz<16777216:\n"
                 @"  raise SystemExit('invalid active VNDRBOOT header')\n"
                 @"hdr_sz=struct.unpack_from('<I',hdr,2096)[0]\n"
                 @"ram_off=((hdr_sz+ps-1)//ps)*ps\n"
-                @"kdata=bytearray(open(k_in,'rb').read())\n"
-                @"mg,cpu,sub,kind=struct.unpack_from('<4I',kdata,0)\n"
-                @"khdr=0\n"
-                @"if mg==0xfeedfacf and kind==12:\n"
-                @"  off=32\n"
-                @"  for _ in range(struct.unpack_from('<I',kdata,16)[0]):\n"
-                @"    c,l=struct.unpack_from('<II',kdata,off)\n"
-                @"    if c==0x80000035:\n"
-                @"      no=struct.unpack_from('<I',kdata,off+24)[0]\n"
-                @"      if kdata[off+no:kdata.index(b'\\0',off+no)]==b'com.apple.kernel':\n"
-                @"        khdr=struct.unpack_from('<Q',kdata,off+16)[0]; break\n"
-                @"    off+=l\n"
-                @"if khdr:\n"
-                @"  off=khdr+32; code=None; integ=None\n"
-                @"  for _ in range(struct.unpack_from('<I',kdata,khdr+16)[0]):\n"
-                @"    c,l=struct.unpack_from('<II',kdata,off)\n"
-                @"    if c==0x19:\n"
-                @"      for i in range(struct.unpack_from('<I',kdata,off+64)[0]):\n"
-                @"        s=off+72+i*80\n"
-                @"        sn,sgn,addr,ssz,pos=struct.unpack_from('<16s16sQQI',kdata,s)\n"
-                @"        sn,sgn=sn.rstrip(b'\\0'),sgn.rstrip(b'\\0')\n"
-                @"        if sn==b'__text' and sgn in (b'__TEXT',b'__TEXT_EXEC') and code is None: code=(pos,ssz)\n"
-                @"        if sn==b'__fips_hmacs' and ssz==32: integ=pos\n"
-                @"    off+=l\n"
-                @"  if code and integ:\n"
-                @"    kdata[integ:integ+32]=hmac.digest(b'\\0',kdata[code[0]:code[0]+code[1]],'sha256')\n"
-                @"blob=bytearray(lzma.compress(bytes(kdata),format=lzma.FORMAT_ALONE,preset=6))\n"
-                @"blob[5:13]=struct.pack('<Q',len(kdata))\n"
+                @"reg={'version':1,'components':{}}\n"
+                @"if reg_in and os.path.isfile(reg_in):\n"
+                @"  try:\n"
+                @"    loaded=json.load(open(reg_in,'r',encoding='utf-8'))\n"
+                @"    if isinstance(loaded,dict) and isinstance(loaded.get('components'),dict): reg=loaded\n"
+                @"  except Exception: pass\n"
+                @"k_blob=None\n"
+                @"if k_in:\n"
+                @"  kdata=bytearray(open(k_in,'rb').read())\n"
+                @"  mg,cpu,sub,kind=struct.unpack_from('<4I',kdata,0)\n"
+                @"  khdr=0\n"
+                @"  if mg==0xfeedfacf and kind==12:\n"
+                @"    off=32\n"
+                @"    for _ in range(struct.unpack_from('<I',kdata,16)[0]):\n"
+                @"      c,l=struct.unpack_from('<II',kdata,off)\n"
+                @"      if c==0x80000035:\n"
+                @"        no=struct.unpack_from('<I',kdata,off+24)[0]\n"
+                @"        if kdata[off+no:kdata.index(b'\\0',off+no)]==b'com.apple.kernel':\n"
+                @"          khdr=struct.unpack_from('<Q',kdata,off+16)[0]; break\n"
+                @"      off+=l\n"
+                @"  if khdr:\n"
+                @"    off=khdr+32; code=None; integ=None\n"
+                @"    for _ in range(struct.unpack_from('<I',kdata,khdr+16)[0]):\n"
+                @"      c,l=struct.unpack_from('<II',kdata,off)\n"
+                @"      if c==0x19:\n"
+                @"        for i in range(struct.unpack_from('<I',kdata,off+64)[0]):\n"
+                @"          s=off+72+i*80\n"
+                @"          sn,sgn,addr,ssz,pos=struct.unpack_from('<16s16sQQI',kdata,s)\n"
+                @"          sn,sgn=sn.rstrip(b'\\0'),sgn.rstrip(b'\\0')\n"
+                @"          if sn==b'__text' and sgn in (b'__TEXT',b'__TEXT_EXEC') and code is None: code=(pos,ssz)\n"
+                @"          if sn==b'__fips_hmacs' and ssz==32: integ=pos\n"
+                @"      off+=l\n"
+                @"    if code and integ:\n"
+                @"      kdata[integ:integ+32]=hmac.digest(b'\\0',kdata[code[0]:code[0]+code[1]],'sha256')\n"
+                @"  k_blob=bytearray(lzma.compress(bytes(kdata),format=lzma.FORMAT_ALONE,preset=6))\n"
+                @"  k_blob[5:13]=struct.pack('<Q',len(kdata))\n"
+                @"if gpu_dir:\n"
+                @"  exe=os.path.join(gpu_dir,'Contents','MacOS','NativeAdrenoMetalV2')\n"
+                @"  if not os.path.isfile(exe): raise SystemExit('NativeAdrenoMetalV2 binary missing')\n"
+                @"  cs=subprocess.run(['/usr/bin/codesign','-dvvv',exe],capture_output=True,text=True)\n"
+                @"  m=re.search(r'^CDHash=([0-9a-fA-F]{40})\\b',cs.stderr+'\\n'+cs.stdout,re.M)\n"
+                @"  if not m: raise SystemExit('failed to extract CDHash for NativeAdrenoMetalV2')\n"
+                @"  reg['components']['nativemetal-v2']=[m.group(1).lower()]\n"
+                @"def rebuild_gpuaddon(old_bytes,bdir):\n"
+                @"  if len(old_bytes)<24 or old_bytes[:8]!=b'NGPUADD2': raise SystemExit('invalid NGPUADD2 gpuaddon')\n"
+                @"  cnt,rsv,tot=struct.unpack_from('<IIQ',old_bytes,8)\n"
+                @"  if tot!=len(old_bytes) or not cnt: raise SystemExit('corrupt NGPUADD2 header')\n"
+                @"  at=24; kept=[]\n"
+                @"  prefix='GPUBundles/NativeAdrenoMetalV2.bundle/'\n"
+                @"  for _ in range(cnt):\n"
+                @"    nl,mode,sz,pk=struct.unpack_from('<IIQQ',old_bytes,at); at+=24\n"
+                @"    npad=(nl+7)&~7; ppad=(pk+7)&~7\n"
+                @"    nm=old_bytes[at:at+nl].split(b'\\0',1)[0].decode()\n"
+                @"    zdata=old_bytes[at+npad:at+npad+pk]; at+=npad+ppad\n"
+                @"    if not nm.startswith(prefix): kept.append((nm,mode,sz,zdata))\n"
+                @"  for root,_,files in os.walk(bdir):\n"
+                @"    for fn in sorted(files):\n"
+                @"      fp=os.path.join(root,fn)\n"
+                @"      if os.path.islink(fp): continue\n"
+                @"      rel=os.path.relpath(fp,bdir).replace(os.sep,'/')\n"
+                @"      raw=open(fp,'rb').read(); st=os.stat(fp)\n"
+                @"      mode=0o755 if (st.st_mode&0o111) else 0o644\n"
+                @"      kept.append((prefix+rel,mode,len(raw),zlib.compress(raw,6)))\n"
+                @"  body=bytearray()\n"
+                @"  for nm,mode,sz,zdata in kept:\n"
+                @"    nb=nm.encode('utf-8')+b'\\0'\n"
+                @"    npad=(len(nb)+7)&~7; ppad=(len(zdata)+7)&~7\n"
+                @"    body+=struct.pack('<IIQQ',len(nb),mode,sz,len(zdata))\n"
+                @"    body+=nb+bytes(npad-len(nb))+zdata+bytes(ppad-len(zdata))\n"
+                @"  return struct.pack('<8sIIQ',b'NGPUADD2',len(kept),0,24+len(body))+bytes(body)\n"
+                @"def rebuild_trustcache(old_tc,cdhashes):\n"
+                @"  if not cdhashes: return old_tc\n"
+                @"  cnt=struct.unpack_from('<I',old_tc,0)[0]\n"
+                @"  offs=list(struct.unpack_from(f'<{cnt}I',old_tc,4))\n"
+                @"  mods=[]\n"
+                @"  for i,o in enumerate(offs):\n"
+                @"    end=offs[i+1] if i+1<cnt else len(old_tc)\n"
+                @"    mbytes=old_tc[o:end]\n"
+                @"    if len(mbytes)>=24 and mbytes[4:20]==UPD_TC_UUID: continue\n"
+                @"    mods.append(mbytes)\n"
+                @"  uniq=sorted({bytes.fromhex(h) for h in cdhashes if len(h)==40})\n"
+                @"  if uniq:\n"
+                @"    um=bytearray(struct.pack('<I16sI',2,UPD_TC_UUID,len(uniq)))\n"
+                @"    for d in uniq: um+=d+b'\\x02\\x00\\x00\\x00'\n"
+                @"    mods.append(bytes(um))\n"
+                @"  hdr_len=((4+4*len(mods))+7)&~7\n"
+                @"  new_offs=[]; cur=hdr_len\n"
+                @"  for m in mods:\n"
+                @"    new_offs.append(cur); cur+=(len(m)+7)&~7\n"
+                @"  out=bytearray(struct.pack(f'<I{len(mods)}I',len(mods),*new_offs))\n"
+                @"  out+=bytes(hdr_len-len(out))\n"
+                @"  for m in mods:\n"
+                @"    out+=m+bytes(((len(m)+7)&~7)-len(m))\n"
+                @"  return bytes(out)\n"
+                @"all_cdh=[h for arr in reg.get('components',{}).values() for h in (arr if isinstance(arr,list) else [])]\n"
                 @"td=tempfile.mkdtemp(prefix='uxrepack-')\n"
                 @"mnt=os.path.join(td,'mnt'); pimg=os.path.join(td,'payload.img')\n"
                 @"os.mkdir(mnt); attached=False\n"
@@ -4812,9 +5282,18 @@ didFinishDownloadingToURL:(NSURL *)location {
                 @"  attached=True\n"
                 @"  pl=os.path.join(mnt,'EFI','UniXNU','Payloads')\n"
                 @"  if not os.path.isdir(pl): raise SystemExit('EFI/UniXNU/Payloads missing in active payload')\n"
-                @"  raw_k=os.path.join(pl,'kernel.macho')\n"
-                @"  if os.path.exists(raw_k): os.remove(raw_k)\n"
-                @"  with open(os.path.join(pl,'kernel.macho.lzma'),'wb') as fk: fk.write(blob)\n"
+                @"  if k_blob is not None:\n"
+                @"    raw_k=os.path.join(pl,'kernel.macho')\n"
+                @"    if os.path.exists(raw_k): os.remove(raw_k)\n"
+                @"    with open(os.path.join(pl,'kernel.macho.lzma'),'wb') as fk: fk.write(k_blob)\n"
+                @"  if gpu_dir:\n"
+                @"    ga_p=os.path.join(pl,'kernel.macho.gpuaddon')\n"
+                @"    new_ga=rebuild_gpuaddon(open(ga_p,'rb').read(),gpu_dir)\n"
+                @"    with open(ga_p,'wb') as fg: fg.write(new_ga)\n"
+                @"  tc_p=os.path.join(pl,'kernel.macho.trustcache')\n"
+                @"  if all_cdh and os.path.isfile(tc_p):\n"
+                @"    new_tc=rebuild_trustcache(open(tc_p,'rb').read(),all_cdh)\n"
+                @"    with open(tc_p,'wb') as ft: ft.write(new_tc)\n"
                 @"  subprocess.run(['/bin/sync'],check=False)\n"
                 @"  subprocess.run(['/usr/bin/hdiutil','detach',mnt],check=True,stdout=subprocess.DEVNULL)\n"
                 @"  attached=False\n"
@@ -4823,13 +5302,23 @@ didFinishDownloadingToURL:(NSURL *)location {
                 @"    fo.seek(ram_off); rem=vram_sz\n"
                 @"    while rem>0:\n"
                 @"      b=fi.read(min(1048576,rem)); fo.write(b); rem-=len(b)\n"
+                @"  if reg_out:\n"
+                @"    with open(reg_out,'w',encoding='utf-8') as fr: json.dump(reg,fr,indent=2,sort_keys=True)\n"
                 @"finally:\n"
                 @"  if attached: subprocess.run(['/usr/bin/hdiutil','detach','-force',mnt],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
                 @"  shutil.rmtree(td,ignore_errors=True)\n";
 
             NSTask *py = [[NSTask alloc] init];
             py.launchPath = @"/usr/bin/python3";
-            py.arguments = @[@"-c", kRepackPy, activeVb, kernelPath, repackedVb];
+            py.arguments = @[
+                @"-c", kRepackPy,
+                activeVb,
+                kernelPath ?: @"",
+                gpuBundlePath ?: @"",
+                kTrustRegistryPath,
+                tmpRegOut,
+                repackedVb
+            ];
             NSPipe *errPipe = [NSPipe pipe];
             py.standardError = errPipe;
             py.standardOutput = [NSFileHandle fileHandleWithNullDevice];
@@ -4846,6 +5335,19 @@ didFinishDownloadingToURL:(NSURL *)location {
             } @catch (NSException *ex) {
                 errMsg = [NSString stringWithFormat:@"启动 python3 封装失败：%@", ex.reason ?: @"异常"];
             }
+        }
+
+        if (!errMsg && [fm fileExistsAtPath:tmpRegOut]) {
+            NSString *regDir = [kTrustRegistryPath stringByDeletingLastPathComponent];
+            char *mkArgs[] = { "-p", (char *)regDir.fileSystemRepresentation, NULL };
+            (void)runRootBinary(auth, "/bin/mkdir", mkArgs);
+            char *instRegArgs[] = {
+                "-m", "0644", "-o", "root", "-g", "wheel",
+                (char *)tmpRegOut.fileSystemRepresentation,
+                (char *)kTrustRegistryPath.fileSystemRepresentation,
+                NULL
+            };
+            (void)runRootBinary(auth, "/usr/bin/install", instRegArgs);
         }
 
         [fm removeItemAtPath:workDir error:nil];

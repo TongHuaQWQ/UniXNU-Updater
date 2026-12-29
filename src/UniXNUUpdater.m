@@ -5462,33 +5462,99 @@ didFinishDownloadingToURL:(NSURL *)location {
     self.authRef = NULL;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        char *args[3] = { (char *)"-w", (char *)[argVal UTF8String], NULL };
-        FILE *pipe = NULL;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        OSStatus st = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, args, &pipe);
-#pragma clang diagnostic pop
-        if (pipe) {
-            char tmp[256];
-            while (fgets(tmp, sizeof(tmp), pipe) != NULL) {}
-            pclose(pipe);
-        }
-        NSString *finalStatus = otaFlashStatusRaw();
-        BOOL ok = (st == errAuthorizationSuccess && [finalStatus containsString:@"state=verified"]);
-        BOOL switched = NO;
-        if (ok && kernelSupportsOtaSlotCtrl()) {
-            char *swArgs[3] = { (char *)"-w", (char *)"kern.unixnu_ota_slot_ctrl=switch_slot", NULL };
-            FILE *swPipe = NULL;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            OSStatus swSt = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, swArgs, &swPipe);
-#pragma clang diagnostic pop
-            if (swPipe) {
-                char tmp[256];
-                while (fgets(tmp, sizeof(tmp), swPipe) != NULL) {}
-                pclose(swPipe);
+        BOOL preSyncOk = YES;
+        NSString *preSyncErr = nil;
+
+        // For UEFI (boot partition) OTA, strictly verify ANDROID! magic and pair-sync
+        // active slot's healthy vendor_boot to the inactive slot BEFORE flashing boot & switching slots.
+        if ([part isEqualToString:@"boot"]) {
+            NSFileHandle *bfh = [NSFileHandle fileHandleForReadingAtPath:dest];
+            NSData *bhead = [bfh readDataOfLength:8];
+            unsigned long long bsz = [bfh seekToEndOfFile];
+            [bfh closeFile];
+            if (bhead.length < 8 || memcmp(bhead.bytes, "ANDROID!", 8) != 0 || bsz > (64ULL * 1024ULL * 1024ULL)) {
+                preSyncOk = NO;
+                preSyncErr = @"安全拦截：boot 分区仅允许合法 ANDROID! UEFI 镜像（<= 64 MiB）";
+            } else if (kernelSupportsOtaDumpActive()) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.updateButton.title = @"同步中…";
+                    self.progressLabel.stringValue = @"UEFI 成对保护：正在同步当前活动槽 vendor_boot 至备用槽…";
+                });
+                NSString *syncDir = [userStageDir() stringByAppendingPathComponent:
+                                     [NSString stringWithFormat:@"uefi-sync-%@", [[NSUUID UUID] UUIDString]]];
+                [[NSFileManager defaultManager] createDirectoryAtPath:syncDir
+                                          withIntermediateDirectories:YES
+                                                           attributes:@{NSFilePosixPermissions: @(0700)}
+                                                                error:nil];
+                NSString *activeVb = [syncDir stringByAppendingPathComponent:@"active_vendor_boot.img"];
+                NSString *dumpArg = [NSString stringWithFormat:@"kern.unixnu_ota_dump_active=vendor_boot:%@", activeVb];
+                char *dumpArgs[] = { "-w", (char *)dumpArg.UTF8String, NULL };
+                OSStatus dst = runRootBinary(auth, "/usr/sbin/sysctl", dumpArgs);
+                struct stat vbSt;
+                if (dst != errAuthorizationSuccess ||
+                    stat(activeVb.fileSystemRepresentation, &vbSt) != 0 ||
+                    vbSt.st_size < (off_t)(16 * 1024 * 1024)) {
+                    preSyncOk = NO;
+                    preSyncErr = @"UEFI 成对保护失败：无法导出当前活动槽 vendor_boot，已中止切槽";
+                } else {
+                    char *cmArgs[] = { "0644", (char *)activeVb.fileSystemRepresentation, NULL };
+                    (void)runRootBinary(auth, "/bin/chmod", cmArgs);
+                    NSString *vbSha = [sha256OfFile(activeVb) lowercaseString] ?: @"";
+                    if (!isValidSha256Hex(vbSha)) {
+                        preSyncOk = NO;
+                        preSyncErr = @"UEFI 成对保护失败：计算活动槽 vendor_boot SHA-256 失败";
+                    } else {
+                        NSString *vbFlashArg = [NSString stringWithFormat:@"kern.unixnu_ota_flash=vendor_boot:%@:%@", vbSha, activeVb];
+                        char *vbFlashArgs[] = { "-w", (char *)vbFlashArg.UTF8String, NULL };
+                        OSStatus vbStRes = runRootBinary(auth, "/usr/sbin/sysctl", vbFlashArgs);
+                        NSString *vbStatus = otaFlashStatusRaw();
+                        if (vbStRes != errAuthorizationSuccess || ![vbStatus containsString:@"state=verified"]) {
+                            preSyncOk = NO;
+                            preSyncErr = @"UEFI 成对保护失败：备用槽 vendor_boot 同步校验未通过，已中止";
+                        }
+                    }
+                }
+                [[NSFileManager defaultManager] removeItemAtPath:syncDir error:nil];
+                if (preSyncOk) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.updateButton.title = @"写 UEFI…";
+                        self.progressLabel.stringValue = @"✓ 备用槽 vendor_boot 已成对同步，正在写入新 UEFI 到备用 boot 槽…";
+                    });
+                }
             }
-            switched = (swSt == errAuthorizationSuccess);
+        }
+
+        BOOL ok = NO;
+        BOOL switched = NO;
+        NSString *finalStatus = @"";
+        if (preSyncOk) {
+            char *args[3] = { (char *)"-w", (char *)[argVal UTF8String], NULL };
+            FILE *pipe = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            OSStatus st = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, args, &pipe);
+#pragma clang diagnostic pop
+            if (pipe) {
+                char tmp[256];
+                while (fgets(tmp, sizeof(tmp), pipe) != NULL) {}
+                fclose(pipe);
+            }
+            finalStatus = otaFlashStatusRaw();
+            ok = (st == errAuthorizationSuccess && [finalStatus containsString:@"state=verified"]);
+            if (ok && kernelSupportsOtaSlotCtrl()) {
+                char *swArgs[3] = { (char *)"-w", (char *)"kern.unixnu_ota_slot_ctrl=switch_slot", NULL };
+                FILE *swPipe = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                OSStatus swSt = AuthorizationExecuteWithPrivileges(auth, "/usr/sbin/sysctl", kAuthorizationFlagDefaults, swArgs, &swPipe);
+#pragma clang diagnostic pop
+                if (swPipe) {
+                    char tmp[256];
+                    while (fgets(tmp, sizeof(tmp), swPipe) != NULL) {}
+                    fclose(swPipe);
+                }
+                switched = (swSt == errAuthorizationSuccess);
+            }
         }
         AuthorizationFree(auth, kAuthorizationFlagDefaults);
 
@@ -5499,6 +5565,13 @@ didFinishDownloadingToURL:(NSURL *)location {
             self.checkButton.enabled = YES;
             self.cloudBuildButton.enabled = YES;
             [self refreshSlotStatus];
+            if (!preSyncOk) {
+                self.updateButton.title = @"重试";
+                self.updateButton.enabled = YES;
+                self.progressLabel.textColor = [NSColor systemRedColor];
+                self.progressLabel.stringValue = preSyncErr ?: @"UEFI 成对同步失败";
+                return;
+            }
             if (ok && switched) {
                 cleanupStagedImages();
                 BOOL sOk = NO, sUnboot = NO;

@@ -17,8 +17,9 @@
 
 static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
 static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
-static NSString *const kUpdaterSelfRepo     = @"TongHuaQWQ/UniXNU-Updater";
-static NSString *const kDefaultWorkflowFile = @"build-kernel-linux.yml";
+static NSString *const kUpdaterSelfRepo      = @"TongHuaQWQ/UniXNU-Updater";
+static NSString *const kOfficialEd25519PubKey = @"uxed1:OFOJ+ojENDiloQq3O85USdsTTs6trosqfiEyZw2JllE=";
+static NSString *const kDefaultWorkflowFile  = @"build-kernel-linux.yml";
 static NSString *const kTrustRegistryPath   = @"/Library/Application Support/UniXNUUpdater/trust-registry.json";
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
@@ -532,12 +533,21 @@ static NSData *decodeFixedHexOrB64(NSString *rawStr, NSString *prefix, NSUIntege
 static NSString *loadTrustedEd25519PubKeyString(NSString **outStorageFmt) {
     if (outStorageFmt) *outStorageFmt = @"none";
     NSData *enc = [NSData dataWithContentsOfFile:ed25519PubKeyStoragePath()];
-    if (enc.length == 0) return @"";
-    NSData *plain = unsealLocalSecretData(enc, outStorageFmt);
-    if (!plain || plain.length == 0) return @"";
-    NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
-    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-    return (decodeFixedHexOrB64(s, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN) != nil) ? s : @"";
+    if (enc.length > 0) {
+        NSData *plain = unsealLocalSecretData(enc, outStorageFmt);
+        if (plain && plain.length > 0) {
+            NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
+            s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+            if (decodeFixedHexOrB64(s, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN) != nil) return s;
+        }
+    }
+    // Built-in official Ed25519 public key fallback (always enforces signature verification out of the box)
+    if (kOfficialEd25519PubKey.length > 0 &&
+        decodeFixedHexOrB64(kOfficialEd25519PubKey, @"uxed1:", UNIXNU_ED25519_PUBKEY_LEN) != nil) {
+        if (outStorageFmt) *outStorageFmt = @"builtin-official";
+        return kOfficialEd25519PubKey;
+    }
+    return @"";
 }
 
 static BOOL saveTrustedEd25519PubKeyString(NSString *pubStr) {
@@ -1188,6 +1198,8 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSTextField   *userlandSheetSummaryLabel;
 @property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
+@property (strong) NSDictionary  *upstreamCatalogJson;
+@property (strong) NSString      *upstreamLatestTag;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
 @property (assign) BOOL           localChannelUnlocked;
 @property (assign) BOOL           userlandBusy;
@@ -1349,7 +1361,11 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 
 - (BOOL)isGitHubChannelSelected {
     if (!self.localChannelUnlocked) return YES;
-    return self.channelPopup.indexOfSelectedItem == 1;
+    return self.channelPopup.indexOfSelectedItem >= 1;
+}
+
+- (BOOL)isFastTrackSelected {
+    return self.channelPopup.indexOfSelectedItem == 2;
 }
 
 - (void)setupStatusItem {
@@ -1689,14 +1705,16 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     self.channelPopup.autoenablesItems = NO;
     [self.channelPopup addItemsWithTitles:@[
         self.localChannelUnlocked ? @"本地局域网源 (开发)" : @"本地局域网源 (已锁定)",
-        @"GitHub Actions (个人仓库)"
+        @"稳定版 · Releases + 清单",
+        @"快更版 · GitHub 标签/Linux"
     ]];
+    NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
     if (!self.localChannelUnlocked) {
         [self.channelPopup itemAtIndex:0].enabled = NO;
-        [self.channelPopup selectItemAtIndex:1];
+        [self.channelPopup selectItemAtIndex:(savedCh == 2 ? 2 : 1)];
     } else {
-        NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
-        [self.channelPopup selectItemAtIndex:(savedCh == 0 ? 0 : 1)];
+        NSInteger idx = (savedCh >= 0 && savedCh <= 2) ? savedCh : 1;
+        [self.channelPopup selectItemAtIndex:idx];
     }
     self.channelPopup.target = self;
     self.channelPopup.action = @selector(channelChanged:);
@@ -2366,16 +2384,22 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *kind = item[@"kind"] ?: @"file";
             BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
             BOOL isAppSelfUpdate = [kind isEqualToString:@"app_self_update"];
+            BOOL isAppZip = [kind isEqualToString:@"app_zip"];
             BOOL isAuthStoreZip = [kind isEqualToString:@"auth_store_zip"];
             BOOL isUefiBootZip = [kind isEqualToString:@"uefi_boot_zip"];
             BOOL requiresAuth = [item[@"requires_auth"] boolValue];
 
             if (!isBundleStage && !isAuthStoreZip && !isUefiBootZip) {
-                if (!isAllowedUserlandInstallPath(dstPath)) {
+                BOOL appZipPathOk = isAppZip &&
+                    [dstPath hasPrefix:@"/Applications/"] &&
+                    [dstPath hasSuffix:@".app"] &&
+                    ![dstPath containsString:@".."] &&
+                    [[dstPath pathComponents] count] == 3;
+                if (!appZipPathOk && !isAllowedUserlandInstallPath(dstPath)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：路径不在精确白名单内 (%@)", dstPath];
                     break;
                 }
-                if (!isAppSelfUpdate && !isAllowedUserlandMode(mode)) {
+                if (!isAppSelfUpdate && !isAppZip && !isAllowedUserlandMode(mode)) {
                     errMsg = [NSString stringWithFormat:@"安全拦截：非法权限位 (%@)", mode];
                     break;
                 }
@@ -2926,6 +2950,62 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     return;
                 }
                 stagedCount++;
+                [completedItems addObject:item];
+                continue;
+            }
+
+            if (isAppZip) {
+                NSString *appFileName = [dstPath lastPathComponent];
+                NSString *zipPath = [stageDir stringByAppendingPathComponent:@"companion_app.zip"];
+                NSString *unDir = [stageDir stringByAppendingPathComponent:@"companion_app_un"];
+                if (![blob writeToFile:zipPath options:NSDataWritingAtomic error:nil]) {
+                    errMsg = [NSString stringWithFormat:@"暂存 %@ 压缩包失败", name];
+                    break;
+                }
+                NSString *gotZipSha = [sha256OfFile(zipPath) lowercaseString] ?: @"";
+                if (![gotZipSha isEqualToString:wantSha]) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ SHA-256 校验不匹配", name];
+                    break;
+                }
+                uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+                if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                    NSString *itemSig = [item[@"ed25519_sig"] isKindOfClass:[NSString class]] ? item[@"ed25519_sig"] : @"";
+                    if (!verifyEd25519FileSignature(gotZipSha, itemSig, edPub)) {
+                        errMsg = [NSString stringWithFormat:@"安全拦截：%@ Ed25519 签名缺失或验证失败", name];
+                        break;
+                    }
+                }
+                if (!runUnzip(zipPath, unDir)) {
+                    errMsg = [NSString stringWithFormat:@"解压 %@ 压缩包失败", name];
+                    break;
+                }
+                NSString *srcApp = findDirectoryRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:appFileName] || [n hasSuffix:@".app"];
+                });
+                if (!srcApp) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：压缩包中未找到 %@", appFileName];
+                    break;
+                }
+                if (!verifyAdHocCodeSignature(srcApp)) {
+                    errMsg = [NSString stringWithFormat:@"安全拦截：%@ 缺少有效代码签名", name];
+                    break;
+                }
+                NSString *tmpNew = [@"/Applications" stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.new", appFileName]];
+                char *rmNewArgs[] = { "-rf", (char *)tmpNew.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmNewArgs);
+                char *dittoArgs[] = { (char *)srcApp.fileSystemRepresentation, (char *)tmpNew.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/usr/bin/ditto", dittoArgs) != errAuthorizationSuccess) {
+                    errMsg = [NSString stringWithFormat:@"拷贝 %@ 失败", name];
+                    break;
+                }
+                char *rmOldArgs[] = { "-rf", (char *)dstPath.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/rm", rmOldArgs);
+                char *mvNewArgs[] = { (char *)tmpNew.fileSystemRepresentation, (char *)dstPath.fileSystemRepresentation, NULL };
+                if (runRootBinary(auth, "/bin/mv", mvNewArgs) != errAuthorizationSuccess) {
+                    errMsg = [NSString stringWithFormat:@"部署 %@ 失败", name];
+                    break;
+                }
+                installedCount++;
                 [completedItems addObject:item];
                 continue;
             }
@@ -3595,10 +3675,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)channelChanged:(id)sender {
-    if (!self.localChannelUnlocked && self.channelPopup.indexOfSelectedItem != 1) {
+    if (!self.localChannelUnlocked && self.channelPopup.indexOfSelectedItem == 0) {
         [self.channelPopup selectItemAtIndex:1];
         self.progressLabel.textColor = [NSColor secondaryLabelColor];
-        self.progressLabel.stringValue = @"本地局域网通道已默认锁定，仅使用 GitHub Actions OTA";
+        self.progressLabel.stringValue = @"本地局域网通道已默认锁定，请在稳定版 / 快更版之间切换";
         return;
     }
     [[NSUserDefaults standardUserDefaults] setInteger:self.channelPopup.indexOfSelectedItem forKey:@"otaChannelIndex"];
@@ -3658,15 +3738,71 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 - (void)fetchUpstreamChangelogWithPAT:(NSString *)pat completion:(void (^)(NSString *ver, NSString *notes))done {
     NSString *up = [self ghUpstreamRepo];
     NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", up];
+    NSString *catUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-catalog.json", up];
     NSString *relUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", up];
+    NSString *tagsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/tags?per_page=1", up];
     NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", up];
     NSString *selfRelUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", kUpdaterSelfRepo];
 
     dispatch_group_t grp = dispatch_group_create();
     __block NSString *jsonVer = nil, *jsonNotes = nil;
     __block NSString *relVer = nil, *relNotes = nil;
+    __block NSString *latestTag = nil;
     __block NSString *upMainSha = nil;
+    __block NSDictionary *catalogDict = nil;
     __block NSDictionary *selfUpdateDict = nil;
+
+    dispatch_group_enter(grp);
+    NSURLRequest *rcat = [NSURLRequest requestWithURL:[NSURL URLWithString:catUrl]
+                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                      timeoutInterval:12.0];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:rcat completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            BOOL catTrusted = YES;
+            uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+            if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+                NSString *sigUrl = [catUrl stringByAppendingString:@".sig"];
+                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
+                __block NSString *csig = nil;
+                NSURLRequest *csreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:10.0];
+                [[[NSURLSession sharedSession] dataTaskWithRequest:csreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                    if (!se && sd && shr.statusCode == 200) {
+                        csig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                    }
+                    dispatch_semaphore_signal(csem);
+                }] resume];
+                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                catTrusted = verifyEd25519ManifestSignature(data, csig, edPub);
+            }
+            if (catTrusted) {
+                NSDictionary *cj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([cj isKindOfClass:[NSDictionary class]]) {
+                    catalogDict = cj;
+                }
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
+
+    dispatch_group_enter(grp);
+    NSMutableURLRequest *rtag = [self githubRequest:tagsUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:rtag completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (!err && data && hr.statusCode == 200) {
+            NSArray *arr = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([arr isKindOfClass:[NSArray class]] && arr.count > 0) {
+                NSDictionary *first = arr[0];
+                if ([first isKindOfClass:[NSDictionary class]] && [first[@"name"] isKindOfClass:[NSString class]]) {
+                    latestTag = first[@"name"];
+                }
+            }
+        }
+        dispatch_group_leave(grp);
+    }] resume];
 
     dispatch_group_enter(grp);
     NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
@@ -3825,11 +3961,30 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
         self.updaterSelfUpdateItem = selfUpdateDict;
-        NSString *ver = jsonVer.length > 0 ? jsonVer : (relVer ?: @"");
-        NSString *notes = jsonNotes.length > 0 ? jsonNotes : (relNotes ?: @"");
-        if (jsonNotes.length > 0 && relNotes.length > 0 && relVer.length > 0 &&
-            ![relVer isEqualToString:jsonVer]) {
-            notes = [NSString stringWithFormat:@"%@\n[Release %@] %@", jsonNotes, relVer, relNotes];
+        if (catalogDict) self.upstreamCatalogJson = catalogDict;
+        if (latestTag.length > 0) self.upstreamLatestTag = latestTag;
+
+        BOOL fastTrack = [self isFastTrackSelected];
+        NSDictionary *stableCh = [catalogDict[@"channels"][@"stable"] isKindOfClass:[NSDictionary class]]
+            ? catalogDict[@"channels"][@"stable"] : nil;
+        NSString *catStableVer = [stableCh[@"version"] isKindOfClass:[NSString class]] ? stableCh[@"version"] : @"";
+        NSString *catStableNotes = [stableCh[@"notes"] isKindOfClass:[NSString class]] ? stableCh[@"notes"] : @"";
+
+        NSString *ver = @"";
+        NSString *notes = @"";
+        if (fastTrack) {
+            ver = latestTag.length > 0 ? latestTag : (jsonVer.length > 0 ? jsonVer : (relVer ?: @""));
+            NSString *shortSha = upMainSha.length >= 7 ? [upMainSha substringToIndex:7] : @"";
+            if (shortSha.length > 0) {
+                ver = ver.length > 0 ? [NSString stringWithFormat:@"%@ (快更 %@)", ver, shortSha] : [NSString stringWithFormat:@"快更 %@", shortSha];
+            }
+            notes = jsonNotes.length > 0 ? jsonNotes : (catStableNotes.length > 0 ? catStableNotes : (relNotes ?: @""));
+        } else {
+            ver = catStableVer.length > 0 ? catStableVer : (jsonVer.length > 0 ? jsonVer : (relVer ?: @""));
+            notes = catStableNotes.length > 0 ? catStableNotes : (jsonNotes.length > 0 ? jsonNotes : (relNotes ?: @""));
+            if (relNotes.length > 0 && relVer.length > 0 && ![relVer isEqualToString:ver]) {
+                notes = [NSString stringWithFormat:@"%@\n[Release %@] %@", notes, relVer, relNotes];
+            }
         }
         self.upstreamLatestVersion = ver;
         self.upstreamLatestNotes = notes;

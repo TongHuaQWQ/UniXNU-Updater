@@ -2080,7 +2080,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     if (pending.count == 1) {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"其他可用更新", firstName];
         if (allDispatchOnly) {
-            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"个人 Fork 尚未构建 · 点击右侧「触发构建」自动云端编译"];
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"%@ · 点击右侧「触发构建」自动云端编译",
+                                                firstVer.length ? firstVer : @"个人 Fork 尚未构建"];
         } else if (hasSelfUpdate) {
             self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"版本 %@ · %@ · 更新后自动重启本应用", firstVer, sizeStr];
         } else {
@@ -2091,7 +2092,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     } else {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项组件）", (unsigned long)pending.count];
         if (allDispatchOnly) {
-            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 个人 Fork 尚未构建，可一键云端编译", firstName];
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · %@，可一键云端编译",
+                                                firstName, firstVer.length ? firstVer : @"个人 Fork 尚未构建"];
         } else if (hasDispatch) {
             self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 含待云端构建组件，点 ⓘ 可分别勾选", firstName];
         } else {
@@ -2386,6 +2388,51 @@ static BOOL isValidSha256Hex(NSString *s) {
         if (!ok) return NO;
     }
     return YES;
+}
+
+// ── GitHub Actions workflow run helpers（CI 构件本地缺失/过期/构建失败判定）──
+static BOOL workflowRunIsActive(NSDictionary *run) {
+    if (![run isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *s = [run[@"status"] isKindOfClass:[NSString class]] ? run[@"status"] : @"";
+    return [s isEqualToString:@"in_progress"] || [s isEqualToString:@"queued"] ||
+           [s isEqualToString:@"waiting"] || [s isEqualToString:@"requested"] ||
+           [s isEqualToString:@"pending"];
+}
+
+static BOOL workflowRunIsFailure(NSDictionary *run) {
+    if (![run isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *c = [run[@"conclusion"] isKindOfClass:[NSString class]] ? run[@"conclusion"] : @"";
+    if (c.length == 0) return NO;
+    return !([c isEqualToString:@"success"] || [c isEqualToString:@"skipped"] ||
+             [c isEqualToString:@"neutral"]);
+}
+
+static NSDictionary *latestSuccessfulRunInArray(NSArray *runs) {
+    if (![runs isKindOfClass:[NSArray class]]) return nil;
+    for (NSDictionary *r in runs) {
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        if ([r[@"conclusion"] isEqualToString:@"success"]) return r;
+    }
+    return nil;
+}
+
+static NSString *workflowRunLabel(NSDictionary *run) {
+    if (![run isKindOfClass:[NSDictionary class]]) return @"";
+    NSString *num = [run[@"run_number"] description] ?: @"?";
+    NSString *concl = [run[@"conclusion"] isKindOfClass:[NSString class]] ? run[@"conclusion"] : @"";
+    if (concl.length == 0) {
+        concl = [run[@"status"] isKindOfClass:[NSString class]] ? run[@"status"] : @"?";
+    }
+    NSString *title = [run[@"display_title"] isKindOfClass:[NSString class]] ? run[@"display_title"] : @"";
+    if (title.length > 40) title = [[title substringToIndex:40] stringByAppendingString:@"…"];
+    return [NSString stringWithFormat:@"Run #%@ %@%@%@", num, concl,
+            title.length ? @" · " : @"", title];
+}
+
+static BOOL iso8601Newer(NSString *a, NSString *b) {
+    if (![a isKindOfClass:[NSString class]] || a.length == 0) return NO;
+    if (![b isKindOfClass:[NSString class]] || b.length == 0) return YES;
+    return [a compare:b] == NSOrderedDescending;
 }
 
 static NSString *extractCodeSignCDHash40(NSString *path) {
@@ -4042,7 +4089,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 
     dispatch_group_enter(grp);
-    NSMutableURLRequest *rtag = [self githubRequest:tagsUrl method:@"GET" pat:pat];
+    NSMutableURLRequest *rtag = [self githubRequest:tagsUrl method:@"GET" pat:nil]; // 上游为公开仓库，勿带个人 PAT（细粒度 PAT 可能只授权了个人 Fork，会 404/403）
     [[[NSURLSession sharedSession] dataTaskWithRequest:rtag completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
         if (!err && data && hr.statusCode == 200) {
@@ -4101,7 +4148,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 
     dispatch_group_enter(grp);
-    NSMutableURLRequest *r2 = [self githubRequest:relUrl method:@"GET" pat:pat];
+    NSMutableURLRequest *r2 = [self githubRequest:relUrl method:@"GET" pat:nil];
     [[[NSURLSession sharedSession] dataTaskWithRequest:r2 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
         if (!err && data && hr.statusCode == 200) {
@@ -4118,7 +4165,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 
     dispatch_group_enter(grp);
-    NSMutableURLRequest *r3 = [self githubRequest:shaUrl method:@"GET" pat:pat];
+    NSMutableURLRequest *r3 = [self githubRequest:shaUrl method:@"GET" pat:nil];
     [r3 setValue:@"application/vnd.github.sha" forHTTPHeaderField:@"Accept"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:r3 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
@@ -4168,9 +4215,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 - (void)fetchUpdaterSelfUpdateNotify:(BOOL)shouldNotify {
     // 自更新探测走公开 GitHub REST API，不依赖用户个人 Fork/PAT。
     // 即使用户尚未配置个人仓库，也能在「其他可用更新」里看到 UniXNU Updater 新版本。
-    NSString *pat = loadGitHubPAT();
     NSString *listUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", kUpdaterSelfRepo];
-    NSMutableURLRequest *req = [self githubRequest:listUrl method:@"GET" pat:pat];
+    // 官方 Updater 仓库是公开的：故意不带个人 PAT，避免细粒度 PAT 只授权个人 Fork 时查不到官方 Release
+    NSMutableURLRequest *req = [self githubRequest:listUrl method:@"GET" pat:nil];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
         if (err || !data || hr.statusCode != 200) return; // 网络/限流失败时保留已有检测结果
@@ -4720,60 +4767,180 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 }
 
+- (void)fetchWorkflowRuns:(NSString *)repo
+                 workflow:(NSString *)workflowFile
+                      pat:(NSString *)pat
+              successOnly:(BOOL)successOnly
+               completion:(void (^)(NSArray *runs))done {
+    if (!repo.length || !workflowFile.length) { done(nil); return; }
+    NSString *urlStr = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/actions/workflows/%@/runs?per_page=%lu%@",
+        repo, workflowFile, successOnly ? 1UL : 10UL, successOnly ? @"&status=success" : @""];
+    NSMutableURLRequest *r = [self githubRequest:urlStr method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        NSArray *runs = nil;
+        if (!err && data && hr.statusCode == 200) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]] && [j[@"workflow_runs"] isKindOfClass:[NSArray class]]) {
+                runs = j[@"workflow_runs"];
+            }
+        }
+        done(runs);
+    }] resume];
+}
+
+// 后台队列同步取某次 run 的匹配 artifact（仅元数据，不下载）；超时返回 nil。
+- (NSDictionary *)synchronousArtifactInRun:(NSNumber *)runId
+                                      repo:(NSString *)repo
+                                       pat:(NSString *)pat
+                                     match:(BOOL (^)(NSString *lowerName))match {
+    if (!runId || !repo.length || !match) return nil;
+    NSString *artUrl = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
+    NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *found = nil;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
+        NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
+        if (!aerr && ad && ahr.statusCode == 200) {
+            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+            for (NSDictionary *a in arts) {
+                if (![a isKindOfClass:[NSDictionary class]] || [a[@"expired"] boolValue]) continue;
+                NSString *name = [a[@"name"] lowercaseString] ?: @"";
+                if (match(name)) { found = a; break; }
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
+    if (!found || ![found[@"archive_download_url"] isKindOfClass:[NSString class]]) return nil;
+    return found;
+}
+
 - (void)fetchStandaloneUefiForRepo:(NSString *)repo
                                pat:(NSString *)pat
                   existingUserland:(NSArray<NSDictionary *> *)existing {
     if (!repo.length) return;
-    NSString *runsUrl = [NSString stringWithFormat:
-        @"https://api.github.com/repos/%@/actions/workflows/build-uefi.yml/runs?status=success&per_page=1",
-        repo];
-    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) return;
-        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
-        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
-        NSNumber *runId = run[@"id"];
-        if (!runId) return;
+    NSString *wf = @"build-uefi.yml";
+    NSString *up = [self ghUpstreamRepo];
+    dispatch_group_t grp = dispatch_group_create();
+    __block NSArray *personalRuns = nil;
+    __block NSArray *upstreamRuns = nil;
 
-        NSString *artUrl = [NSString stringWithFormat:
-            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
-        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
-        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
-            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
-            if (aerr || !ad || ahr.statusCode != 200) return;
-            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
-            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+    dispatch_group_enter(grp);
+    [self fetchWorkflowRuns:repo workflow:wf pat:pat successOnly:NO completion:^(NSArray *runs) {
+        personalRuns = runs;
+        dispatch_group_leave(grp);
+    }];
+    if (up.length > 0 && ![up.lowercaseString isEqualToString:repo.lowercaseString]) {
+        dispatch_group_enter(grp);
+        [self fetchWorkflowRuns:up workflow:wf pat:nil successOnly:YES completion:^(NSArray *runs) {
+            upstreamRuns = runs;
+            dispatch_group_leave(grp);
+        }];
+    }
+
+    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *latestRun = (personalRuns.count > 0 && [personalRuns[0] isKindOfClass:[NSDictionary class]]) ? personalRuns[0] : nil;
+        NSDictionary *latestSuccess = latestSuccessfulRunInArray(personalRuns);
+        NSDictionary *upstreamSuccess = (upstreamRuns.count > 0 && [upstreamRuns[0] isKindOfClass:[NSDictionary class]]) ? upstreamRuns[0] : nil;
+        NSString *installedId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedUefiArtifactId"] ?: @"";
+        NSDictionary *itemToMerge = nil;
+
+        if (!personalRuns) {
+            // 查询失败：仅在本地明确缺记录时提示触发构建
+            if (installedId.length == 0) {
+                itemToMerge = @{
+                    @"id": @"uke-uefi",
+                    @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
+                    @"category": @"uefi",
+                    @"version": @"本地缺少/未记录",
+                    @"kind": @"workflow_dispatch",
+                    @"workflow": wf,
+                    @"workflow_inputs": @{},
+                    @"size_bytes": @0,
+                    @"notes": [NSString stringWithFormat:@"无法查询个人 Fork 的 %@ 构建记录，且本地未记录已安装 UEFI。勾选后点「触发构建」会自动同步上游并重新编译。", wf],
+                };
+            }
+        } else {
             NSDictionary *uefiArt = nil;
-            for (NSDictionary *a in arts) {
-                if ([a[@"expired"] boolValue]) continue;
-                NSString *name = [a[@"name"] lowercaseString] ?: @"";
-                if ([name isEqualToString:@"uke-uefi"] || [name containsString:@"uefi"] || [name hasPrefix:@"boot-uke"]) {
-                    uefiArt = a; break;
+            if (latestSuccess) {
+                uefiArt = [self synchronousArtifactInRun:latestSuccess[@"id"] repo:repo pat:pat match:^BOOL(NSString *name) {
+                    return [name isEqualToString:@"uke-uefi"] || [name containsString:@"uefi"] || [name hasPrefix:@"boot-uke"];
+                }];
+            }
+            BOOL hasArt = (uefiArt != nil);
+            NSString *artIdStr = hasArt ? [NSString stringWithFormat:@"%@", uefiArt[@"id"] ?: @""] : @"";
+            BOOL localMatchesArt = hasArt && installedId.length > 0 && [installedId isEqualToString:artIdStr];
+            BOOL failed = workflowRunIsFailure(latestRun);
+            BOOL active = workflowRunIsActive(latestRun);
+            BOOL upstreamNewer = iso8601Newer(upstreamSuccess[@"created_at"], latestSuccess[@"created_at"]);
+            NSString *runInfo = latestRun ? workflowRunLabel(latestRun) : @"无记录";
+            NSString *upInfo = upstreamSuccess ? workflowRunLabel(upstreamSuccess) : @"无记录";
+
+            if (hasArt && !localMatchesArt) {
+                NSString *headSha = latestSuccess[@"head_sha"] ?: @"";
+                NSString *sha7 = headSha.length > 0 ? [headSha substringToIndex:MIN((NSUInteger)7, headSha.length)] : @"";
+                NSMutableString *notes = [NSMutableString stringWithString:
+                    (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                        ? @"来自 build-uefi.yml：自动先成对同步活动槽 vendor_boot 至备用槽，再将新 UEFI 写入备用 boot 槽并回读校验，双分区全绿后原子切槽。"
+                        : @"来自 build-uefi.yml：下载并校验 ANDROID! UEFI 镜像与 SHA-256 后暂存。"];
+                if (failed) [notes appendFormat:@"\n\n最近一次构建失败：%@", runInfo];
+                itemToMerge = @{
+                    @"id": @"uke-uefi",
+                    @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
+                    @"category": @"uefi",
+                    @"version": [NSString stringWithFormat:@"UEFI Run #%@ · %@", latestSuccess[@"run_number"] ?: @"?", sha7],
+                    @"kind": @"uefi_boot_zip",
+                    @"requires_auth": @YES,
+                    @"url": uefiArt[@"archive_download_url"] ?: @"",
+                    @"size_bytes": uefiArt[@"size_in_bytes"] ?: @0,
+                    @"artifact_id": uefiArt[@"id"] ?: @0,
+                    @"notes": [notes copy],
+                };
+            } else if (!active) {
+                NSString *reason = nil;
+                NSString *ver = nil;
+                if (failed) {
+                    reason = [NSString stringWithFormat:@"你个人 Fork 的上次构建失败（%@）。", runInfo];
+                    ver = @"上次构建失败";
+                } else if (installedId.length == 0) {
+                    reason = @"本地尚未安装/未记录该 UEFI 固件。";
+                    ver = @"本地缺少";
+                } else if (upstreamNewer) {
+                    reason = [NSString stringWithFormat:@"上游仓库已有更新的成功构建（%@）。", upInfo];
+                    ver = @"上游有新构建";
+                } else if (!latestSuccess) {
+                    reason = @"你的个人 Fork 尚未有成功的 UEFI 构建。";
+                    ver = @"尚未成功构建";
+                } else if (!hasArt) {
+                    reason = [NSString stringWithFormat:@"最近一次成功构建（%@）的产物已过期或缺失。", workflowRunLabel(latestSuccess)];
+                    ver = @"构建产物已过期";
+                }
+                if (reason) {
+                    itemToMerge = @{
+                        @"id": @"uke-uefi",
+                        @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
+                        @"category": @"uefi",
+                        @"version": ver,
+                        @"kind": @"workflow_dispatch",
+                        @"workflow": wf,
+                        @"workflow_inputs": @{},
+                        @"size_bytes": @0,
+                        @"notes": [NSString stringWithFormat:@"%@\n\n最近一次构建：%@\n\n勾选后点「触发构建」会自动同步上游并重新运行 %@；完成后再次点「检查更新」即可安装。", reason, runInfo, wf],
+                    };
                 }
             }
-            if (!uefiArt || ![uefiArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
-            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
-            NSDictionary *uefiItem = @{
-                @"id": @"uke-uefi",
-                @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
-                @"category": @"uefi",
-                @"version": [NSString stringWithFormat:@"UEFI Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
-                @"kind": @"uefi_boot_zip",
-                @"requires_auth": @YES,
-                @"url": uefiArt[@"archive_download_url"] ?: @"",
-                @"size_bytes": uefiArt[@"size_in_bytes"] ?: @0,
-                @"artifact_id": uefiArt[@"id"] ?: @0,
-                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
-                    ? @"来自 build-uefi.yml：自动先成对同步活动槽 vendor_boot 至备用槽，再将新 UEFI 写入备用 boot 槽并回读校验，双分区全绿后原子切槽。"
-                    : @"来自 build-uefi.yml：下载并校验 ANDROID! UEFI 镜像与 SHA-256 后暂存。",
-            };
+        }
+        if (itemToMerge) {
+            NSDictionary *item = itemToMerge;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self mergeStandaloneUserlandItem:uefiItem baseUserland:existing];
+                [self mergeStandaloneUserlandItem:item baseUserland:existing];
             });
-        }] resume];
-    }] resume];
+        }
+    });
 }
 
 - (void)mergeStandaloneUserlandItem:(NSDictionary *)item baseUserland:(NSArray<NSDictionary *> *)existing {
@@ -4795,159 +4962,273 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                                          pat:(NSString *)pat
                             existingUserland:(NSArray<NSDictionary *> *)existing {
     if (!repo.length) return;
-    NSString *runsUrl = [NSString stringWithFormat:
-        @"https://api.github.com/repos/%@/actions/workflows/build-apple-auth-store.yml/runs?status=success&per_page=1",
-        repo];
-    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
-    void (^offerDispatchAuthIfMissing)(void) = ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        BOOL allPresent = [fm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
-                          [fm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
-                          [fm fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
-        if (allPresent) return;
-        NSDictionary *dispItem = @{
-            @"id": @"apple-auth-store",
-            @"name": @"AppleAuthStore 认证组件（Apple ID / App Store / iCloud）",
-            @"category": @"sep",
-            @"version": @"个人 Fork 尚未构建",
-            @"kind": @"workflow_dispatch",
-            @"workflow": @"build-apple-auth-store.yml",
-            @"workflow_inputs": @{ @"platform": @"macos", @"pagesize": @"16384" },
-            @"size_bytes": @0,
-            @"notes": @"你的个人 Fork 尚未跑过 build-apple-auth-store.yml。勾选后点「触发构建」自动同步上游并编译三件套，约 4 分钟后点「检查更新」即可一键安装。",
-        };
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self mergeStandaloneUserlandItem:dispItem baseUserland:existing];
-        });
-    };
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) { offerDispatchAuthIfMissing(); return; }
-        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
-        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
-        NSNumber *runId = run[@"id"];
-        if (!runId) { offerDispatchAuthIfMissing(); return; }
+    NSString *wf = @"build-apple-auth-store.yml";
+    NSString *up = [self ghUpstreamRepo];
+    dispatch_group_t grp = dispatch_group_create();
+    __block NSArray *personalRuns = nil;
+    __block NSArray *upstreamRuns = nil;
 
-        NSString *artUrl = [NSString stringWithFormat:
-            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
-        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
-        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
-            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
-            if (aerr || !ad || ahr.statusCode != 200) { offerDispatchAuthIfMissing(); return; }
-            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
-            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+    dispatch_group_enter(grp);
+    [self fetchWorkflowRuns:repo workflow:wf pat:pat successOnly:NO completion:^(NSArray *runs) {
+        personalRuns = runs;
+        dispatch_group_leave(grp);
+    }];
+    if (up.length > 0 && ![up.lowercaseString isEqualToString:repo.lowercaseString]) {
+        dispatch_group_enter(grp);
+        [self fetchWorkflowRuns:up workflow:wf pat:nil successOnly:YES completion:^(NSArray *runs) {
+            upstreamRuns = runs;
+            dispatch_group_leave(grp);
+        }];
+    }
+
+    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL dylibPresent = [fm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"];
+        BOOL daemonPresent = [fm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"];
+        BOOL sapdPresent = [fm fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
+        BOOL allPresent = dylibPresent && daemonPresent && sapdPresent;
+        NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreArtifactId"] ?: @"";
+        NSString *authMissingDetail = [NSString stringWithFormat:@"dylib=%@ unixnu-anisetted=%@ unixnu-sapd=%@",
+                                       dylibPresent ? @"有" : @"缺", daemonPresent ? @"有" : @"缺", sapdPresent ? @"有" : @"缺"];
+
+        NSDictionary *latestRun = (personalRuns.count > 0 && [personalRuns[0] isKindOfClass:[NSDictionary class]]) ? personalRuns[0] : nil;
+        NSDictionary *latestSuccess = latestSuccessfulRunInArray(personalRuns);
+        NSDictionary *upstreamSuccess = (upstreamRuns.count > 0 && [upstreamRuns[0] isKindOfClass:[NSDictionary class]]) ? upstreamRuns[0] : nil;
+        NSDictionary *itemToMerge = nil;
+        BOOL failed = workflowRunIsFailure(latestRun);
+        BOOL active = workflowRunIsActive(latestRun);
+        NSString *runInfo = latestRun ? workflowRunLabel(latestRun) : @"无记录";
+        NSString *upInfo = upstreamSuccess ? workflowRunLabel(upstreamSuccess) : @"无记录";
+
+        // 用户把 build-apple-auth-store.yml 的输入放在 workflow_inputs 里
+        NSDictionary *wfInputs = @{ @"platform": @"macos", @"pagesize": @"16384" };
+
+        if (!personalRuns) {
+            if (!allPresent) {
+                itemToMerge = @{
+                    @"id": @"apple-auth-store",
+                    @"name": @"AppleAuthStore 认证组件（Apple ID / App Store / iCloud）",
+                    @"category": @"sep",
+                    @"version": @"本地缺少组件",
+                    @"kind": @"workflow_dispatch",
+                    @"workflow": wf,
+                    @"workflow_inputs": wfInputs,
+                    @"size_bytes": @0,
+                    @"notes": [NSString stringWithFormat:@"本地缺少 AppleAuthStore 组件（%@），且无法查询个人 Fork 的 %@ 构建记录。勾选后点「触发构建」会自动同步上游并重新编译。", authMissingDetail, wf],
+                };
+            }
+        } else {
             NSDictionary *authArt = nil;
-            for (NSDictionary *a in arts) {
-                if ([a[@"expired"] boolValue]) continue;
-                NSString *name = [a[@"name"] lowercaseString] ?: @"";
-                if ([name isEqualToString:@"uke-apple-auth-store"] || [name containsString:@"apple-auth-store"]) {
-                    authArt = a; break;
+            if (latestSuccess) {
+                authArt = [self synchronousArtifactInRun:latestSuccess[@"id"] repo:repo pat:pat match:^BOOL(NSString *name) {
+                    return [name isEqualToString:@"uke-apple-auth-store"] || [name containsString:@"apple-auth-store"];
+                }];
+            }
+            BOOL hasArt = (authArt != nil);
+            NSString *artIdStr = hasArt ? [NSString stringWithFormat:@"%@", authArt[@"id"] ?: @""] : @"";
+            BOOL localMatchesArt = hasArt && allPresent && installedArtId.length > 0 && [installedArtId isEqualToString:artIdStr];
+            BOOL upstreamNewer = iso8601Newer(upstreamSuccess[@"created_at"], latestSuccess[@"created_at"]);
+
+            if (hasArt && !localMatchesArt) {
+                NSString *headSha = latestSuccess[@"head_sha"] ?: @"";
+                NSString *sha7 = headSha.length > 0 ? [headSha substringToIndex:MIN((NSUInteger)7, headSha.length)] : @"";
+                NSMutableString *notes = [NSMutableString stringWithString:
+                    (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                        ? @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷、自动清理互斥旧服务、写入 trust-registry.json 并在关闭演练模式时同步重合成 vendor_boot TrustCache。"
+                        : @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷并写入 trust-registry.json（待后续内核/GPU 方案 A 封装时自动合成 TrustCache）。"];
+                if (!allPresent) [notes appendFormat:@"\n\n本地当前状态：%@", authMissingDetail];
+                else if (installedArtId.length == 0) [notes appendString:@"\n\n本地已安装，但无法确认对应的构建产物（旧版本安装）。"];
+                else [notes appendFormat:@"\n\n本地已安装（Artifact %@），与最新成功构建不一致。", installedArtId];
+                if (failed) [notes appendFormat:@"\n\n最近一次构建失败：%@", runInfo];
+                itemToMerge = @{
+                    @"id": @"apple-auth-store",
+                    @"name": @"AppleAuthStore 认证组件",
+                    @"category": @"sep",
+                    @"version": [NSString stringWithFormat:@"Auth Run #%@ · %@", latestSuccess[@"run_number"] ?: @"?", sha7],
+                    @"kind": @"auth_store_zip",
+                    @"requires_auth": @YES,
+                    @"url": authArt[@"archive_download_url"] ?: @"",
+                    @"size_bytes": authArt[@"size_in_bytes"] ?: @0,
+                    @"artifact_id": authArt[@"id"] ?: @0,
+                    @"install_path": @"/usr/local/bin/unixnu-anisetted",
+                    @"notes": [notes copy],
+                };
+            } else if (!active) {
+                NSString *reason = nil;
+                NSString *ver = nil;
+                if (failed) {
+                    reason = [NSString stringWithFormat:@"你个人 Fork 的上次构建失败（%@），因此没有收到 AppleAuthStore 更新。", runInfo];
+                    ver = @"上次构建失败";
+                } else if (!allPresent) {
+                    reason = [NSString stringWithFormat:@"本地 AppleAuthStore 文件不完整（%@）。", authMissingDetail];
+                    ver = @"本地缺少组件";
+                } else if (upstreamNewer) {
+                    reason = [NSString stringWithFormat:@"上游仓库已有更新的成功构建（%@）。", upInfo];
+                    ver = @"上游有新构建";
+                } else if (!latestSuccess) {
+                    reason = [NSString stringWithFormat:@"你的个人 Fork 尚未成功运行过 %@。", wf];
+                    ver = @"尚未成功构建";
+                } else if (!hasArt) {
+                    reason = [NSString stringWithFormat:@"最近一次成功构建（%@）的产物已过期或缺失。", workflowRunLabel(latestSuccess)];
+                    ver = @"构建产物已过期";
+                }
+                if (reason) {
+                    itemToMerge = @{
+                        @"id": @"apple-auth-store",
+                        @"name": @"AppleAuthStore 认证组件（Apple ID / App Store / iCloud）",
+                        @"category": @"sep",
+                        @"version": ver,
+                        @"kind": @"workflow_dispatch",
+                        @"workflow": wf,
+                        @"workflow_inputs": wfInputs,
+                        @"size_bytes": @0,
+                        @"notes": [NSString stringWithFormat:@"%@\n\n本地状态：%@\n\n最近一次构建：%@\n\n勾选后点「触发构建」会自动同步上游并重新运行 %@；完成后再次点「检查更新」即可安装。", reason, authMissingDetail, runInfo, wf],
+                    };
                 }
             }
-            if (!authArt || ![authArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
-                offerDispatchAuthIfMissing();
-                return;
-            }
-            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
-            NSDictionary *authItem = @{
-                @"id": @"apple-auth-store",
-                @"name": @"AppleAuthStore 认证组件",
-                @"category": @"sep",
-                @"version": [NSString stringWithFormat:@"Auth Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
-                @"kind": @"auth_store_zip",
-                @"requires_auth": @YES,
-                @"url": authArt[@"archive_download_url"] ?: @"",
-                @"size_bytes": authArt[@"size_in_bytes"] ?: @0,
-                @"artifact_id": authArt[@"id"] ?: @0,
-                @"install_path": @"/usr/local/bin/unixnu-anisetted",
-                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
-                    ? @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷、自动清理互斥旧服务、写入 trust-registry.json 并在关闭演练模式时同步重合成 vendor_boot TrustCache。"
-                    : @"来自 build-apple-auth-store.yml：持久化安装至 Data 卷并写入 trust-registry.json（待后续内核/GPU 方案 A 封装时自动合成 TrustCache）。",
-            };
+        }
+        if (itemToMerge) {
+            NSDictionary *item = itemToMerge;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self mergeStandaloneUserlandItem:authItem baseUserland:existing];
+                [self mergeStandaloneUserlandItem:item baseUserland:existing];
             });
-        }] resume];
-    }] resume];
+        }
+    });
 }
 
 - (void)fetchStandaloneNativeMetalV2ForRepo:(NSString *)repo
                                         pat:(NSString *)pat
                            existingUserland:(NSArray<NSDictionary *> *)existing {
     if (!repo.length) return;
-    NSString *runsUrl = [NSString stringWithFormat:
-        @"https://api.github.com/repos/%@/actions/workflows/build-nativemetal-v2.yml/runs?status=success&per_page=1",
-        repo];
-    NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
-    void (^offerDispatchGpuIfMissing)(void) = ^{
-        if (activeSystemMetalV2ExecPath(@"Contents/MacOS/NativeAdrenoMetalV2") != nil) return;
-        NSDictionary *dispItem = @{
-            @"id": @"nativemetal-v2",
-            @"name": @"NativeAdrenoMetalV2 GPU 驱动",
-            @"category": @"gpu",
-            @"version": @"个人 Fork 尚未构建",
-            @"kind": @"workflow_dispatch",
-            @"workflow": @"build-nativemetal-v2.yml",
-            @"workflow_inputs": @{},
-            @"size_bytes": @0,
-            @"notes": @"你的个人 Fork 尚未跑过 build-nativemetal-v2.yml。勾选后点「触发构建」自动编译最新 Adreno 732 Metal 驱动，完成后点「检查更新」即可安装。",
-        };
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self mergeStandaloneUserlandItem:dispItem baseUserland:existing];
-        });
-    };
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) { offerDispatchGpuIfMissing(); return; }
-        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
-        NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
-        NSNumber *runId = run[@"id"];
-        if (!runId) { offerDispatchGpuIfMissing(); return; }
+    NSString *wf = @"build-nativemetal-v2.yml";
+    NSString *up = [self ghUpstreamRepo];
+    dispatch_group_t grp = dispatch_group_create();
+    __block NSArray *personalRuns = nil;
+    __block NSArray *upstreamRuns = nil;
 
-        NSString *artUrl = [NSString stringWithFormat:
-            @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
-        NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
-        [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
-            NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
-            if (aerr || !ad || ahr.statusCode != 200) { offerDispatchGpuIfMissing(); return; }
-            NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
-            NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
+    dispatch_group_enter(grp);
+    [self fetchWorkflowRuns:repo workflow:wf pat:pat successOnly:NO completion:^(NSArray *runs) {
+        personalRuns = runs;
+        dispatch_group_leave(grp);
+    }];
+    if (up.length > 0 && ![up.lowercaseString isEqualToString:repo.lowercaseString]) {
+        dispatch_group_enter(grp);
+        [self fetchWorkflowRuns:up workflow:wf pat:nil successOnly:YES completion:^(NSArray *runs) {
+            upstreamRuns = runs;
+            dispatch_group_leave(grp);
+        }];
+    }
+
+    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *bundleName = @"NativeAdrenoMetalV2.bundle";
+        NSString *execRel = @"Contents/MacOS/NativeAdrenoMetalV2";
+        BOOL systemPresent = (activeSystemMetalV2ExecPath(execRel) != nil);
+        NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
+        BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
+        BOOL localPresent = systemPresent || bundlePresent;
+        NSString *stagedId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
+
+        NSDictionary *latestRun = (personalRuns.count > 0 && [personalRuns[0] isKindOfClass:[NSDictionary class]]) ? personalRuns[0] : nil;
+        NSDictionary *latestSuccess = latestSuccessfulRunInArray(personalRuns);
+        NSDictionary *upstreamSuccess = (upstreamRuns.count > 0 && [upstreamRuns[0] isKindOfClass:[NSDictionary class]]) ? upstreamRuns[0] : nil;
+        NSDictionary *itemToMerge = nil;
+        BOOL failed = workflowRunIsFailure(latestRun);
+        BOOL active = workflowRunIsActive(latestRun);
+        NSString *runInfo = latestRun ? workflowRunLabel(latestRun) : @"无记录";
+        NSString *upInfo = upstreamSuccess ? workflowRunLabel(upstreamSuccess) : @"无记录";
+
+        if (!personalRuns) {
+            if (!localPresent) {
+                itemToMerge = @{
+                    @"id": @"nativemetal-v2",
+                    @"name": @"NativeAdrenoMetalV2 GPU 驱动",
+                    @"category": @"gpu",
+                    @"version": @"本地缺少驱动",
+                    @"kind": @"workflow_dispatch",
+                    @"workflow": wf,
+                    @"workflow_inputs": @{},
+                    @"size_bytes": @0,
+                    @"notes": [NSString stringWithFormat:@"本地未找到 NativeAdrenoMetalV2.bundle，且无法查询个人 Fork 的 %@ 构建记录。勾选后点「触发构建」会自动编译最新 Adreno 732 Metal 驱动。", wf],
+                };
+            }
+        } else {
             NSDictionary *metalArt = nil;
-            for (NSDictionary *a in arts) {
-                if ([a[@"expired"] boolValue]) continue;
-                NSString *name = [a[@"name"] lowercaseString] ?: @"";
-                if ([name isEqualToString:@"uke-nativemetal-v2"] || [name containsString:@"nativemetal-v2"]) {
-                    metalArt = a; break;
+            if (latestSuccess) {
+                metalArt = [self synchronousArtifactInRun:latestSuccess[@"id"] repo:repo pat:pat match:^BOOL(NSString *name) {
+                    return [name isEqualToString:@"uke-nativemetal-v2"] || [name containsString:@"nativemetal-v2"];
+                }];
+            }
+            BOOL hasArt = (metalArt != nil);
+            NSString *artIdStr = hasArt ? [NSString stringWithFormat:@"%@", metalArt[@"id"] ?: @""] : @"";
+            BOOL localMatchesArt = hasArt && localPresent && stagedId.length > 0 && [stagedId isEqualToString:artIdStr];
+            BOOL upstreamNewer = iso8601Newer(upstreamSuccess[@"created_at"], latestSuccess[@"created_at"]);
+
+            if (hasArt && !localMatchesArt) {
+                NSString *headSha = latestSuccess[@"head_sha"] ?: @"";
+                NSString *sha7 = headSha.length > 0 ? [headSha substringToIndex:MIN((NSUInteger)7, headSha.length)] : @"";
+                NSMutableString *notes = [NSMutableString stringWithString:
+                    (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
+                        ? @"来自独立工作流 build-nativemetal-v2.yml。关闭演练模式后将自动走方案 A：就地替换 vendor_boot 中的 gpuaddon 并按持久化 trust-registry.json 重合成 trustcache，写入备用槽重启生效（无需重编内核）。"
+                        : @"来自独立工作流 build-nativemetal-v2.yml，当前内核将仅校验并暂存，供后续打包使用。"];
+                if (!localPresent) [notes appendString:@"\n\n本地当前未检测到 NativeAdrenoMetalV2.bundle。"];
+                else if (stagedId.length == 0) [notes appendString:@"\n\n本地已有驱动，但无法确认对应的构建产物（旧版本安装）。"];
+                else [notes appendFormat:@"\n\n本地已安装（Artifact %@），与最新成功构建不一致。", stagedId];
+                if (failed) [notes appendFormat:@"\n\n最近一次构建失败：%@", runInfo];
+                itemToMerge = @{
+                    @"id": @"nativemetal-v2",
+                    @"name": @"NativeAdrenoMetalV2 驱动包",
+                    @"version": [NSString stringWithFormat:@"GPU Run #%@ · %@", latestSuccess[@"run_number"] ?: @"?", sha7],
+                    @"kind": @"bundle_stage",
+                    @"requires_auth": @YES,
+                    @"url": metalArt[@"archive_download_url"] ?: @"",
+                    @"size_bytes": metalArt[@"size_in_bytes"] ?: @0,
+                    @"artifact_id": metalArt[@"id"] ?: @0,
+                    @"bundle_name": bundleName,
+                    @"executable_relpath": execRel,
+                    @"notes": [notes copy],
+                };
+            } else if (!active) {
+                NSString *reason = nil;
+                NSString *ver = nil;
+                if (failed) {
+                    reason = [NSString stringWithFormat:@"你个人 Fork 的上次构建失败（%@）。", runInfo];
+                    ver = @"上次构建失败";
+                } else if (!localPresent) {
+                    reason = @"本地未找到 NativeAdrenoMetalV2.bundle。";
+                    ver = @"本地缺少驱动";
+                } else if (upstreamNewer) {
+                    reason = [NSString stringWithFormat:@"上游仓库已有更新的成功构建（%@）。", upInfo];
+                    ver = @"上游有新构建";
+                } else if (!latestSuccess) {
+                    reason = [NSString stringWithFormat:@"你的个人 Fork 尚未成功运行过 %@。", wf];
+                    ver = @"尚未成功构建";
+                } else if (!hasArt) {
+                    reason = [NSString stringWithFormat:@"最近一次成功构建（%@）的产物已过期或缺失。", workflowRunLabel(latestSuccess)];
+                    ver = @"构建产物已过期";
+                }
+                if (reason) {
+                    itemToMerge = @{
+                        @"id": @"nativemetal-v2",
+                        @"name": @"NativeAdrenoMetalV2 GPU 驱动",
+                        @"category": @"gpu",
+                        @"version": ver,
+                        @"kind": @"workflow_dispatch",
+                        @"workflow": wf,
+                        @"workflow_inputs": @{},
+                        @"size_bytes": @0,
+                        @"notes": [NSString stringWithFormat:@"%@\n\n最近一次构建：%@\n\n勾选后点「触发构建」会自动编译最新 Adreno 732 Metal 驱动，完成后点「检查更新」即可安装。", reason, runInfo],
+                    };
                 }
             }
-            if (!metalArt || ![metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
-                offerDispatchGpuIfMissing();
-                return;
-            }
-            NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
-            NSDictionary *gpuItem = @{
-                @"name": @"NativeAdrenoMetalV2 驱动包",
-                @"version": [NSString stringWithFormat:@"GPU Run #%@ · %@", run[@"run_number"] ?: @"?", sha7],
-                @"kind": @"bundle_stage",
-                @"requires_auth": @YES,
-                @"url": metalArt[@"archive_download_url"] ?: @"",
-                @"size_bytes": metalArt[@"size_in_bytes"] ?: @0,
-                @"artifact_id": metalArt[@"id"] ?: @0,
-                @"bundle_name": @"NativeAdrenoMetalV2.bundle",
-                @"executable_relpath": @"Contents/MacOS/NativeAdrenoMetalV2",
-                @"notes": (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive())
-                    ? @"来自独立工作流 build-nativemetal-v2.yml。关闭演练模式后将自动走方案 A：就地替换 vendor_boot 中的 gpuaddon 并按持久化 trust-registry.json 重合成 trustcache，写入备用槽重启生效（无需重编内核）。"
-                    : @"来自独立工作流 build-nativemetal-v2.yml，当前内核将仅校验并暂存，供后续打包使用。",
-            };
+        }
+        if (itemToMerge) {
+            NSDictionary *item = itemToMerge;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self mergeStandaloneUserlandItem:gpuItem baseUserland:existing];
+                [self mergeStandaloneUserlandItem:item baseUserland:existing];
             });
-        }] resume];
-    }] resume];
+        }
+    });
 }
-
 - (void)fetchTinyOtaManifestArtifact:(NSDictionary *)manifestArt
                                  pat:(NSString *)pat
                         baseManifest:(NSMutableDictionary *)base

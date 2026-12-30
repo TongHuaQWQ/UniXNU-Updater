@@ -3997,7 +3997,6 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     NSString *relUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", up];
     NSString *tagsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/tags?per_page=1", up];
     NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", up];
-    NSString *selfRelUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", kUpdaterSelfRepo];
 
     dispatch_group_t grp = dispatch_group_create();
     __block NSString *jsonVer = nil, *jsonNotes = nil;
@@ -4005,7 +4004,6 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     __block NSString *latestTag = nil;
     __block NSString *upMainSha = nil;
     __block NSDictionary *catalogDict = nil;
-    __block NSDictionary *selfUpdateDict = nil;
 
     dispatch_group_enter(grp);
     NSURLRequest *rcat = [NSURLRequest requestWithURL:[NSURL URLWithString:catUrl]
@@ -4134,88 +4132,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         dispatch_group_leave(grp);
     }] resume];
 
-    dispatch_group_enter(grp);
-    NSMutableURLRequest *r4 = [self githubRequest:selfRelUrl method:@"GET" pat:pat];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r4 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (!err && data && hr.statusCode == 200) {
-            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([j isKindOfClass:[NSDictionary class]]) {
-                NSString *tag = [j[@"tag_name"] isKindOfClass:[NSString class]] ? j[@"tag_name"] : @"";
-                if (tag.length > 0 && compareSemVer(tag, appBundleVersionString()) == NSOrderedDescending) {
-                    NSArray *assets = [j[@"assets"] isKindOfClass:[NSArray class]] ? j[@"assets"] : nil;
-                    NSString *zipUrl = nil, *shaUrlAsset = nil, *sigUrlAsset = nil;
-                    NSNumber *zipSize = @0;
-                    for (NSDictionary *a in assets) {
-                        NSString *an = [a[@"name"] lowercaseString] ?: @"";
-                        if ([an hasSuffix:@".zip"]) {
-                            zipUrl = a[@"browser_download_url"];
-                            zipSize = a[@"size"] ?: @0;
-                        } else if ([an hasSuffix:@".sha256"]) {
-                            shaUrlAsset = a[@"browser_download_url"];
-                        } else if ([an hasSuffix:@".zip.sig"] || [an hasSuffix:@".sig"]) {
-                            sigUrlAsset = a[@"browser_download_url"];
-                        }
-                    }
-                    if (zipUrl.length > 0 && shaUrlAsset.length > 0) {
-                        dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
-                        __block NSString *shaHex = nil;
-                        NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
-                                                              cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                          timeoutInterval:10.0];
-                        [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
-                            NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
-                            if (!se && sd && shr.statusCode == 200) {
-                                NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
-                                shaHex = parseFirstSha256HexFromText(stxt);
-                            }
-                            dispatch_semaphore_signal(ssem);
-                        }] resume];
-                        dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-
-                        __block NSString *sigText = @"";
-                        if (sigUrlAsset.length > 0) {
-                            dispatch_semaphore_t gsem = dispatch_semaphore_create(0);
-                            NSURLRequest *greq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrlAsset]
-                                                                  cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                              timeoutInterval:10.0];
-                            [[[NSURLSession sharedSession] dataTaskWithRequest:greq completionHandler:^(NSData *gd, NSURLResponse *gr, NSError *ge) {
-                                NSHTTPURLResponse *ghr = (NSHTTPURLResponse *)gr;
-                                if (!ge && gd && ghr.statusCode == 200) {
-                                    NSString *gtxt = [[NSString alloc] initWithData:gd encoding:NSUTF8StringEncoding];
-                                    sigText = [gtxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-                                }
-                                dispatch_semaphore_signal(gsem);
-                            }] resume];
-                            dispatch_semaphore_wait(gsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-                        }
-                        if (isValidSha256Hex(shaHex)) {
-                            NSString *body = [j[@"body"] isKindOfClass:[NSString class]] && [j[@"body"] length] > 0
-                                ? j[@"body"] : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
-                            NSMutableDictionary *su = [@{
-                                @"id": @"unixnu-updater-self",
-                                @"name": @"UniXNU Updater",
-                                @"category": @"app",
-                                @"version": tag,
-                                @"kind": @"app_self_update",
-                                @"url": zipUrl,
-                                @"size_bytes": zipSize,
-                                @"sha256": shaHex,
-                                @"install_path": @"/Applications/UniXNU Updater.app",
-                                @"notes": body,
-                            } mutableCopy];
-                            if (sigText.length > 0) su[@"ed25519_sig"] = sigText;
-                            selfUpdateDict = su;
-                        }
-                    }
-                }
-            }
-        }
-        dispatch_group_leave(grp);
-    }] resume];
-
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        self.updaterSelfUpdateItem = selfUpdateDict;
         if (catalogDict) self.upstreamCatalogJson = catalogDict;
         if (latestTag.length > 0) self.upstreamLatestTag = latestTag;
 
@@ -4246,6 +4163,111 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         if (upMainSha.length >= 7) self.upstreamMainSha = upMainSha;
         done(ver, notes);
     });
+}
+
+- (void)fetchUpdaterSelfUpdateNotify:(BOOL)shouldNotify {
+    // 自更新探测走公开 GitHub REST API，不依赖用户个人 Fork/PAT。
+    // 即使用户尚未配置个人仓库，也能在「其他可用更新」里看到 UniXNU Updater 新版本。
+    NSString *pat = loadGitHubPAT();
+    NSString *listUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", kUpdaterSelfRepo];
+    NSMutableURLRequest *req = [self githubRequest:listUrl method:@"GET" pat:pat];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return; // 网络/限流失败时保留已有检测结果
+        NSDictionary *best = nil;
+        id arr = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([arr isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *j in arr) {
+                if (![j isKindOfClass:[NSDictionary class]]) continue;
+                if ([j[@"draft"] boolValue] || [j[@"prerelease"] boolValue]) continue;
+                NSString *tag = [j[@"tag_name"] isKindOfClass:[NSString class]] ? j[@"tag_name"] : @"";
+                if (tag.length == 0) continue;
+                if (compareSemVer(tag, appBundleVersionString()) != NSOrderedDescending) continue;
+                if (!best || compareSemVer(tag, best[@"tag_name"]) == NSOrderedDescending) best = j;
+            }
+        }
+        NSDictionary *selfUpdateDict = nil;
+        if (best) {
+            NSString *tag = best[@"tag_name"];
+            NSArray *assets = [best[@"assets"] isKindOfClass:[NSArray class]] ? best[@"assets"] : nil;
+            NSString *zipUrl = nil, *shaUrlAsset = nil, *sigUrlAsset = nil;
+            NSNumber *zipSize = @0;
+            for (NSDictionary *a in assets) {
+                NSString *an = [a[@"name"] lowercaseString] ?: @"";
+                if ([an hasSuffix:@".zip"]) {
+                    zipUrl = a[@"browser_download_url"];
+                    zipSize = a[@"size"] ?: @0;
+                } else if ([an hasSuffix:@".sha256"]) {
+                    shaUrlAsset = a[@"browser_download_url"];
+                } else if ([an hasSuffix:@".zip.sig"] || [an hasSuffix:@".sig"]) {
+                    sigUrlAsset = a[@"browser_download_url"];
+                }
+            }
+            if (zipUrl.length > 0 && shaUrlAsset.length > 0) {
+                dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
+                __block NSString *shaHex = nil;
+                NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
+                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                  timeoutInterval:10.0];
+                [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                    if (!se && sd && shr.statusCode == 200) {
+                        NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                        shaHex = parseFirstSha256HexFromText(stxt);
+                    }
+                    dispatch_semaphore_signal(ssem);
+                }] resume];
+                dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+
+                __block NSString *sigText = @"";
+                if (sigUrlAsset.length > 0) {
+                    dispatch_semaphore_t gsem = dispatch_semaphore_create(0);
+                    NSURLRequest *greq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrlAsset]
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+                    [[[NSURLSession sharedSession] dataTaskWithRequest:greq completionHandler:^(NSData *gd, NSURLResponse *gr, NSError *ge) {
+                        NSHTTPURLResponse *ghr = (NSHTTPURLResponse *)gr;
+                        if (!ge && gd && ghr.statusCode == 200) {
+                            NSString *gtxt = [[NSString alloc] initWithData:gd encoding:NSUTF8StringEncoding];
+                            sigText = [gtxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+                        }
+                        dispatch_semaphore_signal(gsem);
+                    }] resume];
+                    dispatch_semaphore_wait(gsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                }
+                uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+                BOOL needsSig = loadTrustedEd25519PubKey32(edPub, NULL);
+                // 在展示更新前就先校验「sha256 清单 + Ed25519 签名」的一致性，避免向用户推送无法安装的包
+                BOOL sigOk = !needsSig || verifyEd25519FileSignature(shaHex, sigText, edPub);
+                if (isValidSha256Hex(shaHex) && sigOk) {
+                    NSString *body = [best[@"body"] isKindOfClass:[NSString class]] && [best[@"body"] length] > 0
+                        ? best[@"body"] : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
+                    NSMutableDictionary *su = [@{
+                        @"id": @"unixnu-updater-self",
+                        @"name": @"UniXNU Updater",
+                        @"category": @"app",
+                        @"version": tag,
+                        @"kind": @"app_self_update",
+                        @"url": zipUrl,
+                        @"size_bytes": zipSize,
+                        @"sha256": shaHex,
+                        @"install_path": @"/Applications/UniXNU Updater.app",
+                        @"notes": body,
+                    } mutableCopy];
+                    if (sigText.length > 0) su[@"ed25519_sig"] = sigText;
+                    selfUpdateDict = su;
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.updaterSelfUpdateItem = selfUpdateDict;
+            [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+            if (selfUpdateDict && shouldNotify) {
+                [self postNotification:@"UniXNU Updater 有新版本"
+                                  body:[NSString stringWithFormat:@"发现 UniXNU Updater %@，打开更新器即可一键更新。", selfUpdateDict[@"version"] ?: @""]];
+            }
+        });
+    }] resume];
 }
 
 - (void)checkGitHubActionsUpdateNotify:(BOOL)shouldNotify {
@@ -5273,6 +5295,8 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     [self refreshSlotStatus];
     [self.spinner startAnimation:nil];
     BOOL isUserTriggered = (sender != nil);
+    // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release
+    [self fetchUpdaterSelfUpdateNotify:!isUserTriggered];
 
     if ([self isLocalBuildChannelSelected]) {
         [self checkLocalBuildStatusInteractive:isUserTriggered];

@@ -1,0 +1,5 @@
+{
+  "tag": "v0.4.5",
+  "run_id": "52762053219",
+  "notes": "## UniXNU Updater v0.4.5\n\n- 修复自更新查询携带个人 PAT 的问题：官方 Releases / 上游 tags/releases/commits 改为匿名请求，细粒度 PAT 只授权个人仓库时也能发现新版本。\n- `build-apple-auth-store.yml` / `build-uefi.yml` / `build-nativemetal-v2.yml` 等 CI 构件：检查本地是缺失、落后还是已最新；检测上次构建失败并显示原因，提供一键「触发构建」重试。\n- 构建 runner 切换到 `macos-26`（macOS 26 SDK），界面使用新版 macOS 外观。"
+}

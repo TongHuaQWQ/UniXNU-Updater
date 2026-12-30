@@ -1519,8 +1519,12 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
             @"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib",
             @"/usr/local/bin/unixnu-anisetted",
             @"/usr/local/bin/unixnu-sapd",
+            @"/usr/local/bin/unixnu-nacd",
             @"/Library/LaunchDaemons/org.unixnu.anisetted.plist",
             @"/Library/LaunchDaemons/org.unixnu.sapd.plist",
+            @"/Library/LaunchDaemons/org.unixnu.nacd.plist",
+            @"/private/var/db/unixnu-auth/apns_identity.p12",
+            @"/private/var/db/unixnu-auth/nac_signer.conf",
             @"/private/var/db/unixnu-auth/fp-engines/libCoreFP.so",
             @"/private/var/db/unixnu-auth/fp-engines/libstoreapi.so",
             @"/Library/GPUBundles/TurnipDarwinWSI.bundle/Contents/MacOS/TurnipDarwinWSI"
@@ -2852,6 +2856,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSString *srcSapd = findFileRecursive(unDir, ^BOOL(NSString *n) {
                     return [n isEqualToString:@"unixnu-sapd"];
                 });
+                NSString *srcNacd = findFileRecursive(unDir, ^BOOL(NSString *n) {
+                    return [n isEqualToString:@"unixnu-nacd"];
+                });
                 NSString *srcFetchFp = findFileRecursive(unDir, ^BOOL(NSString *n) {
                     return [n isEqualToString:@"fetch-fp-engines.py"];
                 });
@@ -2874,6 +2881,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSMutableArray<NSString *> *verifiedCdhashes = [NSMutableArray array];
                 NSMutableArray<NSString *> *checkPaths = [NSMutableArray arrayWithObjects:srcDylib, srcDaemon, nil];
                 if (srcSapd) [checkPaths addObject:srcSapd];
+                if (srcNacd) [checkPaths addObject:srcNacd];
                 BOOL verifyFailed = NO;
                 for (NSString *cp in checkPaths) {
                     NSString *base = [cp lastPathComponent];
@@ -3031,6 +3039,55 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                         (void)runRootBinary(auth, "/usr/bin/install", instSapdPlistArgs);
                         char *bootSapdArgs[] = { "bootstrap", "system", (char *)dstSapdPlist.fileSystemRepresentation, NULL };
                         (void)runRootBinary(auth, "/bin/launchctl", bootSapdArgs);
+                    }
+                }
+
+                // Optional zero-VM NAC & APNs signer daemon (unixnu-nacd on 127.0.0.1:19836, PR #12 4th component)
+                if (srcNacd) {
+                    NSString *dstNacd = @"/usr/local/bin/unixnu-nacd";
+                    NSString *dstNacdPlist = @"/Library/LaunchDaemons/org.unixnu.nacd.plist";
+                    NSString *nacStateDir = @"/private/var/db/unixnu-auth/nac";
+                    char *mkNacArgs[] = { "-p", (char *)nacStateDir.fileSystemRepresentation, NULL };
+                    (void)runRootBinary(auth, "/bin/mkdir", mkNacArgs);
+
+                    char *instNacdArgs[] = { "-m", "0755", "-o", "root", "-g", "wheel", (char *)srcNacd.fileSystemRepresentation, (char *)dstNacd.fileSystemRepresentation, NULL };
+                    if (runRootBinary(auth, "/usr/bin/install", instNacdArgs) != errAuthorizationSuccess) {
+                        errMsg = @"安装 unixnu-nacd 失败";
+                        break;
+                    }
+                    NSString *nacdPlistContent =
+                        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                        @"<plist version=\"1.0\">\n"
+                        @"<dict>\n"
+                        @"  <key>Label</key>\n"
+                        @"  <string>org.unixnu.nacd</string>\n"
+                        @"  <key>ProcessType</key>\n"
+                        @"  <string>Standard</string>\n"
+                        @"  <key>ProgramArguments</key>\n"
+                        @"  <array>\n"
+                        @"    <string>/usr/local/bin/unixnu-nacd</string>\n"
+                        @"    <string>--state-dir</string>\n"
+                        @"    <string>/private/var/db/unixnu-auth/nac</string>\n"
+                        @"    <string>--port</string>\n"
+                        @"    <string>19836</string>\n"
+                        @"  </array>\n"
+                        @"  <key>RunAtLoad</key>\n"
+                        @"  <true/>\n"
+                        @"  <key>KeepAlive</key>\n"
+                        @"  <true/>\n"
+                        @"  <key>ThrottleInterval</key>\n"
+                        @"  <integer>5</integer>\n"
+                        @"</dict>\n"
+                        @"</plist>\n";
+                    NSString *tmpNacdPlist = [stageDir stringByAppendingPathComponent:@"org.unixnu.nacd.plist"];
+                    if ([nacdPlistContent writeToFile:tmpNacdPlist atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                        char *bootoutNacdArgs[] = { "bootout", "system/org.unixnu.nacd", NULL };
+                        (void)runRootBinary(auth, "/bin/launchctl", bootoutNacdArgs);
+                        char *instNacdPlistArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpNacdPlist.fileSystemRepresentation, (char *)dstNacdPlist.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instNacdPlistArgs);
+                        char *bootNacdArgs[] = { "bootstrap", "system", (char *)dstNacdPlist.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/launchctl", bootNacdArgs);
                     }
                 }
 

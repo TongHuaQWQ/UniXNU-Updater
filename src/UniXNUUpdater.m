@@ -1156,6 +1156,9 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (assign) AuthorizationRef authRef;
 @property (strong) NSTimer *flashPollTimer;
 @property (strong) NSTimer *cloudBuildPollTimer;
+@property (strong) NSTimer *autoCheckTimer;
+@property (strong) NSMenuItem *autoCheckMenuItem;
+@property (strong) NSButton *diagExportButton;
 @property (assign) BOOL readyToReboot;
 @property (strong) NSString *rollbackBanner;
 @property (strong) NSString *upstreamLatestVersion;
@@ -1368,6 +1371,35 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     return self.channelPopup.indexOfSelectedItem == 2;
 }
 
+- (BOOL)isAutoCheckEnabled {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"otaAutoCheckEnabled"] == nil) return YES; // default ON
+    return [ud boolForKey:@"otaAutoCheckEnabled"];
+}
+
+- (void)scheduleAutoCheckTimer {
+    [self.autoCheckTimer invalidate];
+    self.autoCheckTimer = nil;
+    if (![self isAutoCheckEnabled]) return;
+    __weak typeof(self) weakSelf = self;
+    self.autoCheckTimer = [NSTimer scheduledTimerWithTimeInterval:(6.0 * 3600.0) repeats:YES block:^(NSTimer * _Nonnull t) {
+        (void)t;
+        __strong typeof(self) s = weakSelf;
+        if (!s || s.busy || s.userlandBusy || s.readyToReboot) return;
+        [s checkForUpdate:nil];
+    }];
+}
+
+- (IBAction)toggleAutoCheck:(id)sender {
+    BOOL next = ![self isAutoCheckEnabled];
+    [[NSUserDefaults standardUserDefaults] setBool:next forKey:@"otaAutoCheckEnabled"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    self.autoCheckMenuItem.state = next ? NSControlStateValueOn : NSControlStateValueOff;
+    [self scheduleAutoCheckTimer];
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = next ? @"已开启自动检查更新（每 6 小时后台静默检测）" : @"已关闭后台自动检查更新";
+}
+
 - (void)setupStatusItem {
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (@available(macOS 11.0, *)) {
@@ -1384,14 +1416,17 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"打开 UniXNU 更新…" action:@selector(showWindow:) keyEquivalent:@""];
     [menu addItemWithTitle:@"立即检查更新" action:@selector(checkForUpdate:) keyEquivalent:@"r"];
+    self.autoCheckMenuItem = [menu addItemWithTitle:@"自动检查更新（每 6 小时）" action:@selector(toggleAutoCheck:) keyEquivalent:@""];
+    self.autoCheckMenuItem.state = [self isAutoCheckEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItemWithTitle:@"配置个人 GitHub 仓库…" action:@selector(openGitHubConfig:) keyEquivalent:@","];
-    [menu addItemWithTitle:@"导出诊断报告…" action:@selector(exportDiagnostics:) keyEquivalent:@"d"];
+    [menu addItemWithTitle:@"导出用户态与系统诊断报告…" action:@selector(exportDiagnostics:) keyEquivalent:@"d"];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 UniXNU 更新器" action:@selector(terminate:) keyEquivalent:@"q"];
     for (NSMenuItem *item in menu.itemArray) {
         if (item.action != NULL && item.action != @selector(terminate:)) item.target = self;
     }
     self.statusItem.menu = menu;
+    [self scheduleAutoCheckTimer];
 }
 
 - (IBAction)showWindow:(id)sender {
@@ -1409,7 +1444,9 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         NSMutableString *rep = [NSMutableString string];
         [rep appendFormat:@"# UniXNU Updater 脱敏诊断报告 (%@)\n", ts];
         [rep appendFormat:@"app_version: %@\n", appBundleVersionString()];
-        [rep appendFormat:@"channel: %@\n", [self isGitHubChannelSelected] ? @"github-actions" : @"local-lan"];
+        [rep appendFormat:@"channel: %@\n", [self isGitHubChannelSelected] ? ([self isFastTrackSelected] ? @"github-fast" : @"github-stable") : @"local-lan"];
+        [rep appendFormat:@"auto_check_enabled: %@\n", [self isAutoCheckEnabled] ? @"yes (6h)" : @"no"];
+        [rep appendFormat:@"upstream_catalog_loaded: %@\n", self.upstreamCatalogJson ? @"yes (ed25519-verified)" : @"no"];
         [rep appendFormat:@"upstream_repo: %@\n", kDefaultUpstreamRepo];
         [rep appendFormat:@"user_repo: %@\n", [self ghUserRepo].length ? [self ghUserRepo] : @"<unset>"];
         [rep appendFormat:@"pat_configured: %@\n", loadGitHubPAT().length > 0 ? @"yes (redacted)" : @"no"];
@@ -1446,11 +1483,43 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
             [rep appendString:@"path: <not found>\n\n"];
         }
 
-        [rep appendString:@"## Whitelisted Userland Components\n"];
-        for (NSString *p in @[@"/usr/local/bin/uke-rotationsync", @"/Library/LaunchDaemons/com.uke.rotationsync.plist"]) {
-            BOOL ex = [[NSFileManager defaultManager] fileExistsAtPath:p];
+        [rep appendString:@"## Whitelisted Userland Components & Health Snapshot\n"];
+        NSFileManager *dfm = [NSFileManager defaultManager];
+        for (NSString *p in @[
+            @"/usr/local/bin/uke-rotationsync",
+            @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
+            @"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib",
+            @"/usr/local/bin/unixnu-anisetted",
+            @"/usr/local/bin/unixnu-sapd",
+            @"/Library/LaunchDaemons/org.unixnu.anisetted.plist",
+            @"/Library/LaunchDaemons/org.unixnu.sapd.plist",
+            @"/private/var/db/unixnu-auth/fp-engines/libCoreFP.so",
+            @"/private/var/db/unixnu-auth/fp-engines/libstoreapi.so",
+            @"/Library/GPUBundles/TurnipDarwinWSI.bundle/Contents/MacOS/TurnipDarwinWSI"
+        ]) {
+            BOOL ex = [dfm fileExistsAtPath:p];
             [rep appendFormat:@"- %@: %@\n", p, ex ? (sha256OfFile(p) ?: @"<unreadable>") : @"<absent>"];
         }
+
+        [rep appendString:@"\n## AppleAuthStore / Installer / Disk Health\n"];
+        NSString *nmTxt = [[NSString stringWithContentsOfFile:@"/private/var/db/unixnu-auth/auth_native_mode.txt" encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"<absent (default:fast)>";
+        NSString *cgTxt = [[NSString stringWithContentsOfFile:@"/private/var/db/unixnu-auth/cdpd_guard.txt" encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"<absent (default:1)>";
+        [rep appendFormat:@"auth_native_mode.txt: %@\n", nmTxt];
+        [rep appendFormat:@"cdpd_guard.txt: %@\n", cgTxt];
+        NSDictionary *laAttr = [dfm attributesOfItemAtPath:@"/System/Volumes/Data/Library/Apple" error:nil];
+        [rep appendFormat:@"/System/Volumes/Data/Library/Apple: %@\n", [laAttr fileType] ?: @"<absent>"];
+        NSString *dfOut = runQuickToolOutput(@"/bin/df", @[@"-h", @"/", @"/System/Volumes/Data"]);
+        [rep appendFormat:@"df_h:\n%@\n", dfOut.length ? dfOut : @"<unavailable>"];
+        NSString *otOut = runQuickToolOutput(@"/usr/sbin/otctl", @[@"status"]);
+        NSString *otState = @"<unavailable>";
+        for (NSString *ln in [otOut componentsSeparatedByString:@"\n"]) {
+            if ([ln hasPrefix:@"State:"]) { otState = ln; break; }
+        }
+        [rep appendFormat:@"octagon_status: %@\n", otState];
+        NSString *regJson = [NSString stringWithContentsOfFile:kTrustRegistryPath encoding:NSUTF8StringEncoding error:nil];
+        [rep appendFormat:@"\n## TrustCache Registry (%@)\n%@\n", kTrustRegistryPath, regJson.length ? regJson : @"<absent>"];
 
         [rep appendString:@"\n## Staged Artifacts (user-private 0700)\n"];
         NSString *stageRoot = userStageDir();
@@ -1749,10 +1818,17 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 
     [cc addSubview:makeSoftSep(NSMakeRect(14, 45, cw - 28, 0.5))];
 
-    NSTextField *abL = [NSTextField labelWithString:@"A/B 备用槽位演练模式"];
-    abL.frame = NSMakeRect(14, 13, 210, 18);
+    NSTextField *abL = [NSTextField labelWithString:@"A/B 演练模式"];
+    abL.frame = NSMakeRect(14, 13, 120, 18);
     abL.font = [NSFont systemFontOfSize:13.0];
     [cc addSubview:abL];
+
+    self.diagExportButton = [NSButton buttonWithTitle:@"导出诊断…" target:self action:@selector(exportDiagnostics:)];
+    self.diagExportButton.bezelStyle = NSBezelStyleRounded;
+    self.diagExportButton.controlSize = NSControlSizeSmall;
+    self.diagExportButton.frame = NSMakeRect(cw - 148, 11, 82, 22);
+    self.diagExportButton.toolTip = @"导出脱敏的系统与用户态组件健康诊断报告到桌面";
+    [cc addSubview:self.diagExportButton];
 
     self.dryRunSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(cw - 54, 11, 40, 22)];
     self.dryRunSwitch.state = NSControlStateValueOn;

@@ -78,14 +78,26 @@ jobs:
             dist/UniXNU-Updater-macos-arm64.zip
             dist/UniXNU-Updater-macos-arm64.zip.sha256
           )
+          SHA="$(awk '{print $1}' dist/UniXNU-Updater-macos-arm64.zip.sha256)"
+          SIG=""
           if [ -f dist/UniXNU-Updater-macos-arm64.zip.sig ]; then
             ASSETS+=(dist/UniXNU-Updater-macos-arm64.zip.sig)
+            SIG="$(tr -d '[:space:]' < dist/UniXNU-Updater-macos-arm64.zip.sig)"
           fi
+          {
+            echo "UniXNU Updater ${TAG}"
+            echo ""
+            echo "<!-- unixnu-ota-verify"
+            echo "sha256: ${SHA}"
+            [ -n "$SIG" ] && echo "ed25519_sig: ${SIG}"
+            echo "-->"
+          } > release-notes.md
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file release-notes.md
           else
             gh release create "$TAG" "${ASSETS[@]}" \
               --repo "$REPO" \
               --title "UniXNU Updater ${TAG}" \
-              --generate-notes
+              --notes-file release-notes.md
           fi

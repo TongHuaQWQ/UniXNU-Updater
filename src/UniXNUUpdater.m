@@ -1204,6 +1204,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSTextField   *userlandSheetSummaryLabel;
 @property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
+@property (strong) NSString      *selfUpdateProbeStatus;
 @property (strong) NSDictionary  *upstreamCatalogJson;
 @property (strong) NSString      *upstreamLatestTag;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
@@ -1465,6 +1466,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         NSMutableString *rep = [NSMutableString string];
         [rep appendFormat:@"# UniXNU Updater 脱敏诊断报告 (%@)\n", ts];
         [rep appendFormat:@"app_version: %@\n", appBundleVersionString()];
+        [rep appendFormat:@"self_update_probe: %@\n", self.selfUpdateProbeStatus.length ? self.selfUpdateProbeStatus : @"<not-run>"];
         NSString *chName = [self isLocalBuildChannelSelected] ? @"local-xcode-build"
                          : ([self isGitHubChannelSelected] ? ([self isFastTrackSelected] ? @"github-fast" : @"github-stable") : @"local-lan");
         [rep appendFormat:@"channel: %@\n", chName];
@@ -4222,15 +4224,56 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     });
 }
 
+static void parseInlineReleaseVerify(NSString *body, NSString **shaOut, NSString **sigOut) {
+    if (shaOut) *shaOut = nil;
+    if (sigOut) *sigOut = nil;
+    if (![body isKindOfClass:[NSString class]] || body.length == 0) return;
+    NSRange startR = [body rangeOfString:@"<!-- unixnu-ota-verify"];
+    if (startR.location == NSNotFound) return;
+    NSUInteger searchFrom = NSMaxRange(startR);
+    NSRange endR = [body rangeOfString:@"-->" options:0 range:NSMakeRange(searchFrom, body.length - searchFrom)];
+    NSString *block = (endR.location != NSNotFound)
+        ? [body substringWithRange:NSMakeRange(searchFrom, endR.location - searchFrom)]
+        : [body substringFromIndex:searchFrom];
+    for (NSString *rawLine in [block componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([line hasPrefix:@"sha256:"]) {
+            NSString *v = parseFirstSha256HexFromText([line substringFromIndex:7]);
+            if (isValidSha256Hex(v) && shaOut) *shaOut = v;
+        } else if ([line hasPrefix:@"ed25519_sig:"]) {
+            NSString *v = [[line substringFromIndex:12] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([v hasPrefix:@"uxsig1:"] && sigOut) *sigOut = v;
+        }
+    }
+}
+
+static NSString *stripInlineReleaseVerify(NSString *body) {
+    if (![body isKindOfClass:[NSString class]] || body.length == 0) return @"";
+    NSRange startR = [body rangeOfString:@"<!-- unixnu-ota-verify"];
+    if (startR.location == NSNotFound) return [body stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSUInteger searchFrom = NSMaxRange(startR);
+    NSRange endR = [body rangeOfString:@"-->" options:0 range:NSMakeRange(searchFrom, body.length - searchFrom)];
+    NSString *cleaned = (endR.location != NSNotFound)
+        ? [body stringByReplacingCharactersInRange:NSMakeRange(startR.location, NSMaxRange(endR) - startR.location) withString:@""]
+        : [body substringToIndex:startR.location];
+    return [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 - (void)fetchUpdaterSelfUpdateNotify:(BOOL)shouldNotify {
     // 自更新探测走公开 GitHub REST API，不依赖用户个人 Fork/PAT。
-    // 即使用户尚未配置个人仓库，也能在「其他可用更新」里看到 UniXNU Updater 新版本。
+    // 优先从 Release body 内联的 <!-- unixnu-ota-verify --> 读取 sha256 与 Ed25519 签名，
+    // 避免检查更新阶段访问 objects.githubusercontent.com 超时导致静默丢失更新；旧版 Release 自动回退到附件。
     NSString *listUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", kUpdaterSelfRepo];
     // 官方 Updater 仓库是公开的：故意不带个人 PAT，避免细粒度 PAT 只授权个人 Fork 时查不到官方 Release
     NSMutableURLRequest *req = [self githubRequest:listUrl method:@"GET" pat:nil];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) return; // 网络/限流失败时保留已有检测结果
+        if (err || !data || hr.statusCode != 200) {
+            NSString *st = [NSString stringWithFormat:@"api-error (http=%ld, err=%@)",
+                            (long)hr.statusCode, err ? err.localizedDescription : @"none"];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.selfUpdateProbeStatus = st; });
+            return; // 网络/限流失败时保留已有检测结果
+        }
         NSDictionary *best = nil;
         id arr = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if ([arr isKindOfClass:[NSArray class]]) {
@@ -4244,8 +4287,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
         }
         NSDictionary *selfUpdateDict = nil;
+        NSString *probeStatus = [NSString stringWithFormat:@"up-to-date (current=%@)", appBundleVersionString()];
         if (best) {
             NSString *tag = best[@"tag_name"];
+            NSString *rawBody = [best[@"body"] isKindOfClass:[NSString class]] ? best[@"body"] : @"";
             NSArray *assets = [best[@"assets"] isKindOfClass:[NSArray class]] ? best[@"assets"] : nil;
             NSString *zipUrl = nil, *shaUrlAsset = nil, *sigUrlAsset = nil;
             NSNumber *zipSize = @0;
@@ -4260,24 +4305,30 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     sigUrlAsset = a[@"browser_download_url"];
                 }
             }
-            if (zipUrl.length > 0 && shaUrlAsset.length > 0) {
-                dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
-                __block NSString *shaHex = nil;
-                NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
-                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                  timeoutInterval:10.0];
-                [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
-                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
-                    if (!se && sd && shr.statusCode == 200) {
-                        NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
-                        shaHex = parseFirstSha256HexFromText(stxt);
-                    }
-                    dispatch_semaphore_signal(ssem);
-                }] resume];
-                dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            if (zipUrl.length > 0) {
+                NSString *inlineSha = nil, *inlineSig = nil;
+                parseInlineReleaseVerify(rawBody, &inlineSha, &inlineSig);
+                __block NSString *shaHex = inlineSha;
+                __block NSString *sigText = inlineSig ?: @"";
+                NSString *verifySource = (inlineSha.length > 0 && inlineSig.length > 0) ? @"inline-body" : @"assets";
 
-                __block NSString *sigText = @"";
-                if (sigUrlAsset.length > 0) {
+                if (!isValidSha256Hex(shaHex) && shaUrlAsset.length > 0) {
+                    dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
+                    NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+                    [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                        NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                        if (!se && sd && shr.statusCode == 200) {
+                            NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                            shaHex = parseFirstSha256HexFromText(stxt);
+                        }
+                        dispatch_semaphore_signal(ssem);
+                    }] resume];
+                    dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                }
+
+                if (sigText.length == 0 && sigUrlAsset.length > 0) {
                     dispatch_semaphore_t gsem = dispatch_semaphore_create(0);
                     NSURLRequest *greq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrlAsset]
                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -4295,10 +4346,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
                 BOOL needsSig = loadTrustedEd25519PubKey32(edPub, NULL);
                 // 在展示更新前就先校验「sha256 清单 + Ed25519 签名」的一致性，避免向用户推送无法安装的包
-                BOOL sigOk = !needsSig || verifyEd25519FileSignature(shaHex, sigText, edPub);
-                if (isValidSha256Hex(shaHex) && sigOk) {
-                    NSString *body = [best[@"body"] isKindOfClass:[NSString class]] && [best[@"body"] length] > 0
-                        ? best[@"body"] : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
+                BOOL shaOk = isValidSha256Hex(shaHex);
+                BOOL sigOk = !needsSig || (shaOk && verifyEd25519FileSignature(shaHex, sigText, edPub));
+                if (shaOk && sigOk) {
+                    NSString *cleanBody = stripInlineReleaseVerify(rawBody);
+                    NSString *body = cleanBody.length > 0
+                        ? cleanBody : @"包含稳定性修复与新特性，更新完成后将自动重启本应用。";
                     NSMutableDictionary *su = [@{
                         @"id": @"unixnu-updater-self",
                         @"name": @"UniXNU Updater",
@@ -4313,10 +4366,18 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     } mutableCopy];
                     if (sigText.length > 0) su[@"ed25519_sig"] = sigText;
                     selfUpdateDict = su;
+                    probeStatus = [NSString stringWithFormat:@"available (%@, source=%@, sig=ok)", tag, verifySource];
+                } else {
+                    probeStatus = [NSString stringWithFormat:@"verify-failed (%@, source=%@, sha=%@, sig=%@)",
+                                   tag, verifySource, shaOk ? @"ok" : @"missing/timeout",
+                                   sigText.length > 0 ? (sigOk ? @"ok" : @"invalid") : @"missing/timeout"];
                 }
+            } else {
+                probeStatus = [NSString stringWithFormat:@"missing-zip-asset (%@)", tag];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.selfUpdateProbeStatus = probeStatus;
             self.updaterSelfUpdateItem = selfUpdateDict;
             [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
             if (selfUpdateDict && shouldNotify) {
@@ -4327,34 +4388,47 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 }
 
+- (NSData *)fetchPublicRepoFileRawOrAPI:(NSString *)repo path:(NSString *)relPath {
+    NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/%@", repo, relPath];
+    __block NSData *outData = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:8.0];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (!e && d && [(NSHTTPURLResponse *)r statusCode] == 200) outData = d;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)));
+    if (outData.length > 0) return outData;
+
+    // Fallback: api.github.com raw contents endpoint (works even when raw.githubusercontent.com times out)
+    NSString *apiUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/contents/%@?ref=main", repo, relPath];
+    NSMutableURLRequest *areq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:apiUrl]
+                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                    timeoutInterval:12.0];
+    [areq setValue:@"application/vnd.github.raw" forHTTPHeaderField:@"Accept"];
+    [areq setValue:@"UniXNUUpdater/0.4" forHTTPHeaderField:@"User-Agent"];
+    dispatch_semaphore_t asem = dispatch_semaphore_create(0);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:areq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (!e && d && [(NSHTTPURLResponse *)r statusCode] == 200) outData = d;
+        dispatch_semaphore_signal(asem);
+    }] resume];
+    dispatch_semaphore_wait(asem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+    return outData;
+}
+
 - (void)fetchOfficialUserlandChangelog {
     // 官方设备仓的用户态组件清单与个人 Fork/PAT、用户自定义上游无关。
-    // 单独拉取官方 ota-changelog.json 并验签，确保「其他可用更新」里的
-    // 旋转/SEP/Gunyah/灵动岛条目在任何通道/仓库配置下都能出现。
-    NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", kDefaultUpstreamRepo];
-    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
-                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                    timeoutInterval:12.0];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) return;
+    // 优先 raw.githubusercontent.com，超时自动回退 api.github.com raw contents 并 Ed25519 验签。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [self fetchPublicRepoFileRawOrAPI:kDefaultUpstreamRepo path:@"ota-changelog.json"];
+        if (data.length == 0) return;
         BOOL trusted = YES;
         uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
         if (loadTrustedEd25519PubKey32(edPub, NULL)) {
-            __block NSString *sig = nil;
-            NSString *sigUrl = [rawUrl stringByAppendingString:@".sig"];
-            NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
-                                                  cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                              timeoutInterval:10.0];
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
-                NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
-                if (!se && sd && shr.statusCode == 200) {
-                    sig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
-                }
-                dispatch_semaphore_signal(sem);
-            }] resume];
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            NSData *sd = [self fetchPublicRepoFileRawOrAPI:kDefaultUpstreamRepo path:@"ota-changelog.json.sig"];
+            NSString *sig = sd.length ? [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding] : nil;
             trusted = (sig.length > 0 && verifyEd25519ManifestSignature(data, sig, edPub));
         }
         if (!trusted) return;
@@ -4365,7 +4439,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             self.officialUserlandUpdates = ups;
             [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
         });
-    }] resume];
+    });
 }
 
 - (void)checkGitHubActionsUpdateNotify:(BOOL)shouldNotify {

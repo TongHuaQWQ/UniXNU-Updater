@@ -79,16 +79,23 @@ jobs:
             dist/UniXNU-Updater-macos-arm64.zip.sha256
             dist/UniXNU-Updater-macos-arm64.zip.sig
           )
+          SHA="$(awk '{print $1}' dist/UniXNU-Updater-macos-arm64.zip.sha256)"
+          SIG="$(tr -d '[:space:]' < dist/UniXNU-Updater-macos-arm64.zip.sig)"
+          if [ ! -s release-notes.md ]; then
+            printf '构建自 Actions run %s（补发）。\n' "$RUN_ID" > release-notes.md
+          fi
+          {
+            echo ""
+            echo "<!-- unixnu-ota-verify"
+            echo "sha256: ${SHA}"
+            echo "ed25519_sig: ${SIG}"
+            echo "-->"
+          } >> release-notes.md
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file release-notes.md
           else
-            if [ -s release-notes.md ]; then
-              gh release create "$TAG" "${ASSETS[@]}" --repo "$REPO" \
-                --title "UniXNU Updater ${TAG}" \
-                --notes-file release-notes.md
-            else
-              gh release create "$TAG" "${ASSETS[@]}" --repo "$REPO" \
-                --title "UniXNU Updater ${TAG}" \
-                --notes "构建自 Actions run ${RUN_ID}（补发）。"
-            fi
+            gh release create "$TAG" "${ASSETS[@]}" --repo "$REPO" \
+              --title "UniXNU Updater ${TAG}" \
+              --notes-file release-notes.md
           fi

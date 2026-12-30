@@ -1952,9 +1952,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         if (self.standaloneUserlandItems.count > 0) {
             appendItems(self.standaloneUserlandItems);
         }
-        if ([self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
-            appendItems(self.upstreamChangelogJson[@"userland_updates"]);
-        }
+    }
+    // The upstream changelog is Ed25519-signed and public: show its userland OTA entries
+    // in every channel, independent of the personal repo/PAT or a successful CI run.
+    if ([self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
+        appendItems(self.upstreamChangelogJson[@"userland_updates"]);
     }
 
     if (combined.count == 0) {
@@ -4135,6 +4137,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 if (changelogTrusted) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         self.upstreamChangelogJson = j;
+                        [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
                     });
                 }
                 NSDictionary *latest = [j[@"latest"] isKindOfClass:[NSDictionary class]] ? j[@"latest"] : nil;
@@ -5578,6 +5581,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     BOOL isUserTriggered = (sender != nil);
     // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release
     [self fetchUpdaterSelfUpdateNotify:!isUserTriggered];
+    // 公开的 ota-changelog.json 不依赖个人仓库/PAT：没有配置个人 GitHub 时也拉取一次，
+    // 这样「其他可用更新」里的用户态组件（旋转/SEP/Gunyah/灵动岛）仍然可见。
+    if (![self isGitHubChannelSelected] || [self ghUserRepo].length == 0 || loadGitHubPAT().length == 0) {
+        [self fetchUpstreamChangelogWithPAT:@"" completion:^(NSString *ver, NSString *notes) {
+            (void)ver; (void)notes;
+        }];
+    }
 
     if ([self isLocalBuildChannelSelected]) {
         [self checkLocalBuildStatusInteractive:isUserTriggered];

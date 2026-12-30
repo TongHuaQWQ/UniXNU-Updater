@@ -1938,8 +1938,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         return;
     }
     NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
-    for (NSDictionary *item in combined) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
+    for (NSDictionary *rawItem in combined) {
+        if (![rawItem isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *item = rawItem;
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
         NSString *kind = item[@"kind"] ?: @"file";
@@ -1957,11 +1958,21 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         } else if ([kind isEqualToString:@"auth_store_zip"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreArtifactId"] ?: @"";
-            BOOL allPresent = [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+            NSString *dylibPath = @"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib";
+            BOOL allPresent = [[NSFileManager defaultManager] fileExistsAtPath:dylibPath] &&
                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
             if (allPresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:installedArtId]) {
                 continue; // Already installed this exact AppleAuthStore artifact (dylib + anisetted + sapd)
+            }
+            if (allPresent) {
+                NSString *diskSha = [[sha256OfFile(dylibPath) lowercaseString] ?: @"" copy];
+                NSString *lastOtaSha = [[[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreDylibSha256"] lowercaseString] ?: @"";
+                if (diskSha.length == 64 && lastOtaSha.length == 64 && ![diskSha isEqualToString:lastOtaSha]) {
+                    NSMutableDictionary *mut = [item mutableCopy];
+                    mut[@"local_dev_override"] = @YES;
+                    item = mut;
+                }
             }
         } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
@@ -2151,9 +2162,10 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         CGFloat y = rowH * (CGFloat)i;
         NSView *row = [[FlippedClipDocumentView alloc] initWithFrame:NSMakeRect(0, y, svW - 14.0, rowH)];
 
+        BOOL isLocalDev = [item[@"local_dev_override"] boolValue];
         NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(userlandSheetCheckboxChanged:)];
         cb.frame = NSMakeRect(12, 32, 20, 20);
-        cb.state = NSControlStateValueOn;
+        cb.state = isLocalDev ? NSControlStateValueOff : NSControlStateValueOn;
         cb.tag = (NSInteger)i;
         [row addSubview:cb];
         [cbs addObject:cb];
@@ -2185,14 +2197,20 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *metaStr = ver.length
             ? [NSString stringWithFormat:@"%@ · %@ · %@", catLabel ?: @"组件", ver, szStr]
             : [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"组件", szStr];
+        if (isLocalDev) {
+            metaStr = [metaStr stringByAppendingString:@" · 本地开发版（默认不覆盖）"];
+        }
         NSTextField *metaL = [NSTextField labelWithString:metaStr];
         metaL.frame = NSMakeRect(textX, 29, textW, 15);
         metaL.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        metaL.textColor = [NSColor secondaryLabelColor];
+        metaL.textColor = isLocalDev ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
         metaL.lineBreakMode = NSLineBreakByTruncatingTail;
         [row addSubview:metaL];
 
         NSString *desc = item[@"notes"] ?: @"优化与稳定性修复";
+        if (isLocalDev) {
+            desc = [NSString stringWithFormat:@"检测到本地开发修改版，已默认取消勾选以防误覆盖；勾选可切回云端版。%@", desc];
+        }
         if ([item[@"kind"] isEqualToString:@"bundle_stage"]) {
             NSString *sysExec = activeSystemMetalV2ExecPath(item[@"executable_relpath"]);
             NSString *sysSha = sysExec ? [sha256OfFile(sysExec) lowercaseString] : nil;
@@ -2905,6 +2923,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
                 if (artId.length > 0) {
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedAuthStoreArtifactId"];
+                }
+                NSString *installedDylibSha = [sha256OfFile(@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib") lowercaseString];
+                if (installedDylibSha.length == 64) {
+                    [[NSUserDefaults standardUserDefaults] setObject:installedDylibSha forKey:@"installedAuthStoreDylibSha256"];
                 }
 
                 if (auth && kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&

@@ -2739,6 +2739,29 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     }
                 }
 
+                // Seed macOS 27.3 defaults (only if absent, preserving user overrides):
+                // - auth_native_mode.txt = fast (native App Store /auth/v1/native/fast)
+                // - cdpd_guard.txt = 0 (allow native macOS CDP/Octagon enrollment for iCloud Passwords & Keychain)
+                NSString *authDbDir = @"/private/var/db/unixnu-auth";
+                char *mkAuthDbArgs[] = { "-p", (char *)authDbDir.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/mkdir", mkAuthDbArgs);
+                NSString *nativeModePath = [authDbDir stringByAppendingPathComponent:@"auth_native_mode.txt"];
+                if (![fm fileExistsAtPath:nativeModePath]) {
+                    NSString *tmpNativeMode = [stageDir stringByAppendingPathComponent:@"auth_native_mode.txt"];
+                    if ([@"fast\n" writeToFile:tmpNativeMode atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                        char *instModeArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpNativeMode.fileSystemRepresentation, (char *)nativeModePath.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instModeArgs);
+                    }
+                }
+                NSString *cdpdGuardPath = [authDbDir stringByAppendingPathComponent:@"cdpd_guard.txt"];
+                if (![fm fileExistsAtPath:cdpdGuardPath]) {
+                    NSString *tmpCdpdGuard = [stageDir stringByAppendingPathComponent:@"cdpd_guard.txt"];
+                    if ([@"0\n" writeToFile:tmpCdpdGuard atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                        char *instGuardArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpCdpdGuard.fileSystemRepresentation, (char *)cdpdGuardPath.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instGuardArgs);
+                    }
+                }
+
                 // Anti-duplication Lock 3 & Anti-drop: update persistent trust-registry.json by component key
                 NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];
                 NSData *oldRegData = [NSData dataWithContentsOfFile:kTrustRegistryPath];

@@ -1,0 +1,5 @@
+{
+  "tag": "v0.4.6",
+  "run_id": "52775303807",
+  "notes": "## UniXNU Updater v0.4.6\n\n- 修复用户态组件 OTA 发现：独立拉取并 Ed25519 验签官方 `TongHuaQWQ/UniXNU-uke-macOS` 的 `ota-changelog.json`，不再依赖个人 Fork、PAT、所选通道或个人 CI 成功记录。\n- 在「其他可用更新」卡片中直接合并并展示官方签名的用户态热更新组件（四向自动旋转 `uke-rotationsync`、SEP 同步 `uke-sep-tool`、Gunyah `uke-vmm`/`uke-linux` 等），点击即可正常校验安装。\n- 诊断报告补充当前配置的上游仓库与官方签名清单加载状态。"
+}

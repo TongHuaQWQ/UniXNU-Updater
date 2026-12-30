@@ -4290,8 +4290,6 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (void)fetchUpstreamChangelogWithPAT:(NSString *)pat completion:(void (^)(NSString *ver, NSString *notes))done {
     NSString *up = [self ghUpstreamRepo];
-    NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", up];
-    NSString *catUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-catalog.json", up];
     NSString *relUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", up];
     NSString *tagsUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/tags?per_page=1", up];
     NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", up];
@@ -4304,30 +4302,15 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     __block NSDictionary *catalogDict = nil;
 
     dispatch_group_enter(grp);
-    NSURLRequest *rcat = [NSURLRequest requestWithURL:[NSURL URLWithString:catUrl]
-                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                      timeoutInterval:12.0];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:rcat completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (!err && data && hr.statusCode == 200) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [self fetchPublicRepoFileRawOrAPI:up path:@"ota-catalog.json"];
+        if (data.length > 0) {
             BOOL catTrusted = YES;
             uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
             if (loadTrustedEd25519PubKey32(edPub, NULL)) {
-                NSString *sigUrl = [catUrl stringByAppendingString:@".sig"];
-                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
-                __block NSString *csig = nil;
-                NSURLRequest *csreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:10.0];
-                [[[NSURLSession sharedSession] dataTaskWithRequest:csreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
-                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
-                    if (!se && sd && shr.statusCode == 200) {
-                        csig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
-                    }
-                    dispatch_semaphore_signal(csem);
-                }] resume];
-                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-                catTrusted = verifyEd25519ManifestSignature(data, csig, edPub);
+                NSData *sd = [self fetchPublicRepoFileRawOrAPI:up path:@"ota-catalog.json.sig"];
+                NSString *csig = sd.length ? [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding] : nil;
+                catTrusted = (csig.length > 0 && verifyEd25519ManifestSignature(data, csig, edPub));
             }
             if (catTrusted) {
                 NSDictionary *cj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -4337,7 +4320,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
         }
         dispatch_group_leave(grp);
-    }] resume];
+    });
 
     dispatch_group_enter(grp);
     NSMutableURLRequest *rtag = [self githubRequest:tagsUrl method:@"GET" pat:nil]; // 上游为公开仓库，勿带个人 PAT（细粒度 PAT 可能只授权了个人 Fork，会 404/403）
@@ -4356,30 +4339,15 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 
     dispatch_group_enter(grp);
-    NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
-                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                    timeoutInterval:12.0];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r1 completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (!err && data && hr.statusCode == 200) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [self fetchPublicRepoFileRawOrAPI:up path:@"ota-changelog.json"];
+        if (data.length > 0) {
             BOOL changelogTrusted = YES;
             uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
             if (loadTrustedEd25519PubKey32(edPub, NULL)) {
-                NSString *sigUrl = [rawUrl stringByAppendingString:@".sig"];
-                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
-                __block NSString *csig = nil;
-                NSURLRequest *csreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:10.0];
-                [[[NSURLSession sharedSession] dataTaskWithRequest:csreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
-                    NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
-                    if (!se && sd && shr.statusCode == 200) {
-                        csig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
-                    }
-                    dispatch_semaphore_signal(csem);
-                }] resume];
-                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-                changelogTrusted = verifyEd25519ManifestSignature(data, csig, edPub);
+                NSData *sd = [self fetchPublicRepoFileRawOrAPI:up path:@"ota-changelog.json.sig"];
+                NSString *csig = sd.length ? [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding] : nil;
+                changelogTrusted = (csig.length > 0 && verifyEd25519ManifestSignature(data, csig, edPub));
             }
             NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([j isKindOfClass:[NSDictionary class]]) {
@@ -4397,7 +4365,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
         }
         dispatch_group_leave(grp);
-    }] resume];
+    });
 
     dispatch_group_enter(grp);
     NSMutableURLRequest *r2 = [self githubRequest:relUrl method:@"GET" pat:nil];
@@ -4432,7 +4400,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        if (catalogDict) self.upstreamCatalogJson = catalogDict;
+        if (catalogDict) {
+            self.upstreamCatalogJson = catalogDict;
+            [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+        }
         if (latestTag.length > 0) self.upstreamLatestTag = latestTag;
 
         BOOL fastTrack = [self isFastTrackSelected];
@@ -5940,6 +5911,9 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
 - (IBAction)checkForUpdate:(id)sender {
     if (self.busy || self.readyToReboot || self.localBuildRunning) return;
     [self refreshSlotStatus];
+    // 热插拔支持：每次点击「检查更新」实时重读本地 component-versions.json 台账并重算列表，
+    // 删掉/恢复该文件无需重启 App 即可立即切换普通用户与开发者视角。
+    [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
     [self.spinner startAnimation:nil];
     BOOL isUserTriggered = (sender != nil);
     // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release

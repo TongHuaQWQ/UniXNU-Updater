@@ -2582,9 +2582,6 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSUInteger dispatchedCount = 0;
         BOOL selfUpdated = NO;
         NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
-        // Optional trustcache registration for generic userland file items (e.g. Dynamic Island's
-        // uke-bind-mount which carries the private com.apple.private.bindfs-allow entitlement).
-        NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *trustAdditions = [NSMutableDictionary dictionary];
 
         for (NSDictionary *item in items) {
             NSString *name = item[@"name"] ?: @"组件";
@@ -3413,74 +3410,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安装 %@ 失败 (err=%d)", name, (int)est];
                 break;
             }
-            BOOL wantsTrustcache = [item[@"trustcache"] boolValue];
-            if (wantsTrustcache) {
-                // Private-entitlement binaries are killed by AMFI until their CDHash is in the
-                // kernel trustcache; skip the immediate service start and repack the trustcache
-                // after the whole batch is installed.
-                NSString *cdh = extractCodeSignCDHash40(dstPath);
-                NSString *compKey = [item[@"trustcache_component"] isKindOfClass:[NSString class]]
-                    ? item[@"trustcache_component"]
-                    : ([item[@"id"] isKindOfClass:[NSString class]]
-                        ? item[@"id"]
-                        : ([name isKindOfClass:[NSString class]] ? name : @"userland"));
-                if (cdh.length == 40) {
-                    NSMutableArray<NSString *> *arr = trustAdditions[compKey];
-                    if (!arr) arr = [NSMutableArray array];
-                    if (![arr containsObject:cdh]) [arr addObject:cdh];
-                    trustAdditions[compKey] = arr;
-                }
-            }
-            if (svc.length > 0 && !wantsTrustcache) {
+            if (svc.length > 0) {
                 char *kcArgs[] = { "kickstart", "-k", (char *)svc.UTF8String, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
             installedCount++;
             [completedItems addObject:item];
-        }
-
-        if (trustAdditions.count > 0 && auth &&
-            kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
-            self.dryRunSwitch.state == NSControlStateValueOff) {
-            // Merge new CDHashes into persistent trust-registry.json, then reuse the existing
-            // vendor_boot repack/flash pipeline (trustcache rebuild + inactive slot + switch).
-            NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];
-            NSData *oldRegData = [NSData dataWithContentsOfFile:kTrustRegistryPath];
-            if (oldRegData) {
-                NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:oldRegData options:0 error:nil];
-                if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
-                    reg = [parsed mutableCopy];
-                    reg[@"components"] = [parsed[@"components"] mutableCopy];
-                }
-            }
-            for (NSString *compKey in trustAdditions) {
-                reg[@"components"][compKey] = [trustAdditions[compKey] copy];
-            }
-            NSData *newRegData = [NSJSONSerialization dataWithJSONObject:reg
-                                                                 options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys)
-                                                                   error:nil];
-            NSString *tmpReg = [stageDir stringByAppendingPathComponent:@"trust-registry.json"];
-            BOOL regWritten = NO;
-            if (newRegData && [newRegData writeToFile:tmpReg atomically:YES]) {
-                char *mkRegArgs[] = { "-p", (char *)"/Library/Application Support/UniXNUUpdater", NULL };
-                (void)runRootBinary(auth, "/bin/mkdir", mkRegArgs);
-                char *instRegArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel",
-                                        (char *)tmpReg.fileSystemRepresentation,
-                                        (char *)kTrustRegistryPath.fileSystemRepresentation, NULL };
-                regWritten = (runRootBinary(auth, "/usr/bin/install", instRegArgs) == errAuthorizationSuccess);
-            }
-            if (regWritten) {
-                AuthorizationRef handoffAuth = auth;
-                auth = NULL;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.userlandBusy = NO;
-                    [self releaseAuthRef];
-                    self.authRef = handoffAuth;
-                    [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:nil];
-                });
-                [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
-                return;
-            }
         }
 
         if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);

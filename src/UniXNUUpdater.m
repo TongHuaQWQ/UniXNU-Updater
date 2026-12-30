@@ -23,12 +23,31 @@ static NSString *const kUpdaterSelfRepo      = @"TongHuaQWQ/UniXNU-Updater";
 static NSString *const kOfficialEd25519PubKey = @"uxed1:OFOJ+ojENDiloQq3O85USdsTTs6trosqfiEyZw2JllE=";
 static NSString *const kDefaultWorkflowFile  = @"build-kernel-linux.yml";
 static NSString *const kTrustRegistryPath   = @"/Library/Application Support/UniXNUUpdater/trust-registry.json";
+static NSString *const kComponentVersionsPath = @"/Library/Application Support/UniXNUUpdater/component-versions.json";
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
 
 static NSString *appBundleVersionString(void) {
     NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     return (v.length > 0) ? v : @"0.3.5";
+}
+
+static BOOL isSemVerString(NSString *s) {
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    NSString *t = [[s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if ([t hasPrefix:@"v"]) t = [t substringFromIndex:1];
+    if (t.length == 0) return NO;
+    unichar c0 = [t characterAtIndex:0];
+    return (c0 >= '0' && c0 <= '9') && [t rangeOfString:@"."].location != NSNotFound;
+}
+
+static NSDictionary<NSString *, NSString *> *loadLocalComponentVersions(void) {
+    NSData *d = [NSData dataWithContentsOfFile:kComponentVersionsPath];
+    if (!d) return @{};
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return @{};
+    NSDictionary *comps = obj[@"components"];
+    return [comps isKindOfClass:[NSDictionary class]] ? comps : @{};
 }
 
 static NSComparisonResult compareSemVer(NSString *a, NSString *b) {
@@ -1206,6 +1225,8 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
 @property (strong) NSString      *selfUpdateProbeStatus;
 @property (strong) NSDictionary  *upstreamCatalogJson;
+@property (strong) NSDictionary  *officialChangelogJson;
+@property (assign) BOOL           continueKernelUpdateAfterUserland;
 @property (strong) NSString      *upstreamLatestTag;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
 @property (assign) BOOL           localChannelUnlocked;
@@ -1552,6 +1573,8 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [rep appendFormat:@"octagon_status: %@\n", otState];
         NSString *regJson = [NSString stringWithContentsOfFile:kTrustRegistryPath encoding:NSUTF8StringEncoding error:nil];
         [rep appendFormat:@"\n## TrustCache Registry (%@)\n%@\n", kTrustRegistryPath, regJson.length ? regJson : @"<absent>"];
+        NSString *verJson = [NSString stringWithContentsOfFile:kComponentVersionsPath encoding:NSUTF8StringEncoding error:nil];
+        [rep appendFormat:@"\n## Component Versions Ledger (%@)\n%@\n", kComponentVersionsPath, verJson.length ? verJson : @"<absent>"];
 
         [rep appendString:@"\n## Staged Artifacts (user-private 0700)\n"];
         NSString *stageRoot = userStageDir();
@@ -1977,21 +2000,65 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         [self setUserlandCardVisible:NO];
         return;
     }
+    NSDictionary<NSString *, NSString *> *localVers = loadLocalComponentVersions();
+    NSMutableDictionary<NSString *, NSString *> *catalogVers = [NSMutableDictionary dictionary];
+    NSArray *catComps = [self.upstreamCatalogJson isKindOfClass:[NSDictionary class]] ? self.upstreamCatalogJson[@"components"] : nil;
+    if ([catComps isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *cc in catComps) {
+            if (![cc isKindOfClass:[NSDictionary class]]) continue;
+            NSString *cid = [cc[@"id"] isKindOfClass:[NSString class]] ? cc[@"id"] : @"";
+            NSString *cver = [cc[@"version"] isKindOfClass:[NSString class]] ? cc[@"version"] : @"";
+            if (cid.length > 0 && isSemVerString(cver)) catalogVers[cid] = cver;
+        }
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *mandatoryMap = [NSMutableDictionary dictionary];
+    void (^collectRequired)(id) = ^(id reqArr) {
+        if (![reqArr isKindOfClass:[NSArray class]]) return;
+        for (NSDictionary *req in reqArr) {
+            if (![req isKindOfClass:[NSDictionary class]]) continue;
+            NSString *rid = [req[@"id"] isKindOfClass:[NSString class]] ? req[@"id"] : @"";
+            if (rid.length > 0 && !mandatoryMap[rid]) mandatoryMap[rid] = req;
+        }
+    };
+    if ([self.upstreamChangelogJson isKindOfClass:[NSDictionary class]] && [self.upstreamChangelogJson[@"latest"] isKindOfClass:[NSDictionary class]]) {
+        collectRequired(self.upstreamChangelogJson[@"latest"][@"required_userland"]);
+    }
+    if ([self.officialChangelogJson isKindOfClass:[NSDictionary class]] && [self.officialChangelogJson[@"latest"] isKindOfClass:[NSDictionary class]]) {
+        collectRequired(self.officialChangelogJson[@"latest"][@"required_userland"]);
+    }
+    if ([self.upstreamCatalogJson isKindOfClass:[NSDictionary class]] &&
+        [self.upstreamCatalogJson[@"channels"] isKindOfClass:[NSDictionary class]] &&
+        [self.upstreamCatalogJson[@"channels"][@"stable"] isKindOfClass:[NSDictionary class]]) {
+        collectRequired(self.upstreamCatalogJson[@"channels"][@"stable"][@"required_userland"]);
+    }
+
     NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
     for (NSDictionary *rawItem in combined) {
         if (![rawItem isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *item = rawItem;
+        NSString *compId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : @"";
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
         NSString *kind = item[@"kind"] ?: @"file";
+        NSString *localVer = (compId.length > 0 && [localVers[compId] isKindOfClass:[NSString class]]) ? localVers[compId] : @"";
+        NSString *remoteSemVer = isSemVerString(item[@"version"]) ? item[@"version"] : (catalogVers[compId] ?: @"");
+        BOOL onDisk = NO;
+
         if ([kind isEqualToString:@"app_self_update"]) {
             NSString *remoteVer = item[@"version"] ?: @"";
             if (remoteVer.length == 0 || compareSemVer(remoteVer, appBundleVersionString()) != NSOrderedDescending) {
                 continue; // Already running same or newer UniXNU Updater
             }
         } else if ([kind isEqualToString:@"uefi_boot_zip"]) {
+            onDisk = YES;
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *flashedUefiId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedUefiArtifactId"] ?: @"";
+            NSString *uefiVer = catalogVers[@"uefi-unified"] ?: remoteSemVer;
+            NSString *uefiLocal = localVers[@"uefi-unified"] ?: localVer;
+            if (isSemVerString(uefiLocal) && isSemVerString(uefiVer) &&
+                compareSemVer(uefiLocal, uefiVer) != NSOrderedAscending) {
+                continue; // Local component-versions.json is >= remote version
+            }
             if (artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:flashedUefiId]) {
                 continue; // Already flashed/staged this exact UEFI artifact
             }
@@ -2002,6 +2069,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             BOOL allPresent = [[NSFileManager defaultManager] fileExistsAtPath:dylibPath] &&
                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
+            onDisk = allPresent;
+            if (allPresent && isSemVerString(localVer) && isSemVerString(remoteSemVer) &&
+                compareSemVer(localVer, remoteSemVer) != NSOrderedAscending) {
+                continue; // Local component-versions.json is >= remote version (dev or already installed)
+            }
             if (allPresent && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:installedArtId]) {
                 continue; // Already installed this exact AppleAuthStore artifact (dylib + anisetted + sapd)
             }
@@ -2017,12 +2089,30 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         } else if ([kind isEqualToString:@"workflow_dispatch"]) {
             NSString *wf = item[@"workflow"] ?: @"";
             if (wf.length == 0) continue;
+            if (compId.length > 0 && isSemVerString(localVer) && isSemVerString(remoteSemVer) &&
+                compareSemVer(localVer, remoteSemVer) != NSOrderedAscending) {
+                BOOL presentOnDisk = ([compId isEqualToString:@"apple-auth-store"] &&
+                                      [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"]) ||
+                                     ([compId isEqualToString:@"nativemetal-v2"] && activeSystemMetalV2ExecPath(nil) != nil) ||
+                                     [compId isEqualToString:@"uefi-unified"] || [compId isEqualToString:@"uke-uefi"];
+                if (presentOnDisk) continue;
+            }
         } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
             NSString *bundleName = item[@"bundle_name"] ?: @"NativeAdrenoMetalV2.bundle";
             NSString *execRel = isAllowedBundleStageExecRel(item[@"executable_relpath"])
                 ? item[@"executable_relpath"] : @"Contents/MacOS/NativeAdrenoMetalV2";
+            NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
+            BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
+            BOOL sysPresent = (activeSystemMetalV2ExecPath(execRel) != nil);
+            onDisk = (bundlePresent || sysPresent);
+            NSString *gpuLocal = localVers[@"nativemetal-v2"] ?: localVer;
+            NSString *gpuRemote = catalogVers[@"nativemetal-v2"] ?: remoteSemVer;
+            if (onDisk && isSemVerString(gpuLocal) && isSemVerString(gpuRemote) &&
+                compareSemVer(gpuLocal, gpuRemote) != NSOrderedAscending) {
+                continue; // Local component-versions.json is >= remote version
+            }
             // 1. Compare against currently loaded system GPU bundle first
             if (wantSha.length == 64) {
                 NSString *sysExec = activeSystemMetalV2ExecPath(execRel);
@@ -2032,9 +2122,6 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
                 }
             }
             // 2. Compare against already verified & staged (or installed system) bundle
-            NSString *stagedExec = [[userStageDir() stringByAppendingPathComponent:bundleName] stringByAppendingPathComponent:execRel];
-            BOOL bundlePresent = [[NSFileManager defaultManager] fileExistsAtPath:stagedExec];
-            BOOL sysPresent = (activeSystemMetalV2ExecPath(execRel) != nil);
             if ((bundlePresent || sysPresent) && artId.length > 0 && ![artId isEqualToString:@"0"] && [artId isEqualToString:stagedArtId]) {
                 continue; // Already downloaded, verified, and staged/installed this exact artifact
             }
@@ -2044,9 +2131,32 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             }
         } else {
             if (path.length == 0) continue;
+            onDisk = [[NSFileManager defaultManager] fileExistsAtPath:path];
+            if (onDisk && isSemVerString(localVer) && isSemVerString(remoteSemVer) &&
+                compareSemVer(localVer, remoteSemVer) != NSOrderedAscending) {
+                continue; // Local component-versions.json is >= remote version
+            }
             NSString *diskSha = [[sha256OfFile(path) lowercaseString] ?: @"" copy];
             if (wantSha.length == 64 && [diskSha isEqualToString:wantSha]) {
                 continue; // Already up to date on disk!
+            }
+        }
+
+        // Check if this component is mandatory with the current kernel major update
+        NSDictionary *reqRule = (compId.length > 0) ? mandatoryMap[compId] : nil;
+        if (reqRule) {
+            NSString *minVer = [reqRule[@"min_version"] isKindOfClass:[NSString class]] ? reqRule[@"min_version"] : @"";
+            BOOL needsMandatory = !onDisk || !isSemVerString(localVer) ||
+                                  (isSemVerString(minVer) && compareSemVer(localVer, minVer) == NSOrderedAscending);
+            if (needsMandatory) {
+                NSMutableDictionary *mut = [item mutableCopy];
+                mut[@"mandatory_with_kernel"] = @YES;
+                mut[@"local_dev_override"] = @NO;
+                mut[@"default_unchecked"] = @NO;
+                if ([reqRule[@"reason"] isKindOfClass:[NSString class]]) {
+                    mut[@"mandatory_reason"] = reqRule[@"reason"];
+                }
+                item = mut;
             }
         }
         [pending addObject:item];
@@ -2233,9 +2343,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         BOOL isLocalDev = [item[@"local_dev_override"] boolValue];
         BOOL isDefUnchecked = [item[@"default_unchecked"] boolValue];
         BOOL isWfDispatch = [item[@"kind"] isEqualToString:@"workflow_dispatch"];
+        BOOL isMandatory = [item[@"mandatory_with_kernel"] boolValue];
         NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(userlandSheetCheckboxChanged:)];
         cb.frame = NSMakeRect(12, 32, 20, 20);
-        cb.state = (isLocalDev || isDefUnchecked) ? NSControlStateValueOff : NSControlStateValueOn;
+        cb.state = isMandatory ? NSControlStateValueOn : ((isLocalDev || isDefUnchecked) ? NSControlStateValueOff : NSControlStateValueOn);
+        cb.enabled = !isMandatory;
         cb.tag = (NSInteger)i;
         [row addSubview:cb];
         [cbs addObject:cb];
@@ -2269,18 +2381,25 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *metaStr = ver.length
             ? [NSString stringWithFormat:@"%@ · %@ · %@", catLabel ?: @"组件", ver, szStr]
             : [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"组件", szStr];
-        if (isLocalDev) {
+        if (isMandatory) {
+            metaStr = [metaStr stringByAppendingString:@" · 随内核强制更新"];
+        } else if (isLocalDev) {
             metaStr = [metaStr stringByAppendingString:@" · 本地开发版（默认不覆盖）"];
         }
         NSTextField *metaL = [NSTextField labelWithString:metaStr];
         metaL.frame = NSMakeRect(textX, 29, textW, 15);
         metaL.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        metaL.textColor = (isLocalDev || isWfDispatch) ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
+        metaL.textColor = isMandatory ? [NSColor systemRedColor] : ((isLocalDev || isWfDispatch) ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor]);
         metaL.lineBreakMode = NSLineBreakByTruncatingTail;
         [row addSubview:metaL];
 
         NSString *desc = item[@"notes"] ?: @"优化与稳定性修复";
-        if (isLocalDev) {
+        if (isMandatory) {
+            NSString *mReason = [item[@"mandatory_reason"] isKindOfClass:[NSString class]] ? item[@"mandatory_reason"] : @"";
+            desc = mReason.length > 0
+                ? [NSString stringWithFormat:@"【必装配套】%@ · %@", mReason, desc]
+                : [NSString stringWithFormat:@"【必装配套】此内核大更新要求同步更新该组件。%@", desc];
+        } else if (isLocalDev) {
             desc = [NSString stringWithFormat:@"检测到本地开发修改版，已默认取消勾选以防误覆盖；勾选可切回云端版。%@", desc];
         }
         if ([item[@"kind"] isEqualToString:@"bundle_stage"]) {
@@ -2526,6 +2645,48 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         fclose(pipe);
     }
     return est;
+}
+
+- (void)recordLocalComponentVersion:(NSString *)compId
+                            version:(NSString *)ver
+                               auth:(AuthorizationRef)auth
+                           stageDir:(NSString *)stageDir {
+    if (!auth || compId.length == 0 || !isSemVerString(ver)) return;
+    NSMutableDictionary *ledger = [@{ @"schema_version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];
+    NSData *oldData = [NSData dataWithContentsOfFile:kComponentVersionsPath];
+    if (oldData) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:oldData options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
+            ledger = [parsed mutableCopy];
+            ledger[@"components"] = [parsed[@"components"] mutableCopy];
+        }
+    }
+    ledger[@"components"][compId] = ver;
+    NSData *outData = [NSJSONSerialization dataWithJSONObject:ledger options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+    if (!outData) return;
+    NSString *tmpPath = [stageDir stringByAppendingPathComponent:@"component-versions.json"];
+    if ([outData writeToFile:tmpPath atomically:YES]) {
+        char *mkArgs[] = { "-p", "/Library/Application Support/UniXNUUpdater", NULL };
+        (void)runRootBinary(auth, "/bin/mkdir", mkArgs);
+        char *instArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel",
+                             (char *)tmpPath.fileSystemRepresentation,
+                             (char *)kComponentVersionsPath.fileSystemRepresentation, NULL };
+        (void)runRootBinary(auth, "/usr/bin/install", instArgs);
+    }
+}
+
+- (NSString *)resolvedCatalogSemVerForComponentId:(NSString *)compId fallback:(NSString *)fallback {
+    if (isSemVerString(fallback)) return fallback;
+    NSArray *comps = [self.upstreamCatalogJson isKindOfClass:[NSDictionary class]] ? self.upstreamCatalogJson[@"components"] : nil;
+    if ([comps isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *cc in comps) {
+            if ([cc isKindOfClass:[NSDictionary class]] && [[cc[@"id"] description] isEqualToString:compId]) {
+                NSString *v = [cc[@"version"] isKindOfClass:[NSString class]] ? cc[@"version"] : @"";
+                if (isSemVerString(v)) return v;
+            }
+        }
+    }
+    return @"0.0.1";
 }
 
 - (IBAction)installUserlandUpdates:(id)sender {
@@ -2803,6 +2964,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 if (artId.length > 0) {
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedUefiArtifactId"];
                 }
+                [self recordLocalComponentVersion:@"uefi-unified"
+                                          version:[self resolvedCatalogSemVerForComponentId:@"uefi-unified" fallback:item[@"version"]]
+                                             auth:auth
+                                         stageDir:stageDir];
                 if (auth && kernelSupportsOtaFlash() && self.dryRunSwitch.state == NSControlStateValueOff) {
                     AuthorizationRef handoffAuth = auth;
                     auth = NULL;
@@ -3158,6 +3323,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 if (artId.length > 0) {
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"installedAuthStoreArtifactId"];
                 }
+                [self recordLocalComponentVersion:@"apple-auth-store"
+                                          version:[self resolvedCatalogSemVerForComponentId:@"apple-auth-store" fallback:item[@"version"]]
+                                             auth:auth
+                                         stageDir:stageDir];
                 NSString *installedDylibSha = [sha256OfFile(@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib") lowercaseString];
                 if (installedDylibSha.length == 64) {
                     [[NSUserDefaults standardUserDefaults] setObject:installedDylibSha forKey:@"installedAuthStoreDylibSha256"];
@@ -3482,6 +3651,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 char *kcArgs[] = { "kickstart", "-k", (char *)svc.UTF8String, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
+            NSString *itemId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : @"";
+            NSString *itemVer = [item[@"version"] isKindOfClass:[NSString class]] ? item[@"version"] : @"";
+            if (itemId.length > 0 && isSemVerString(itemVer)) {
+                [self recordLocalComponentVersion:itemId version:itemVer auth:auth stageDir:stageDir];
+            }
             installedCount++;
             [completedItems addObject:item];
         }
@@ -3499,6 +3673,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
             if (selfUpdated) self.updaterSelfUpdateItem = nil;
             if (errMsg) {
+                self.continueKernelUpdateAfterUserland = NO;
                 self.pendingUserlandUpdates = remaining;
                 if (remaining.count > 0) [self refreshUserlandCardUI];
                 self.userlandInstallButton.enabled = (remaining.count > 0);
@@ -3506,6 +3681,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 self.userlandSubtitle.textColor = [NSColor systemRedColor];
                 self.userlandSubtitle.stringValue = errMsg;
             } else if (selfUpdated) {
+                self.continueKernelUpdateAfterUserland = NO;
                 self.pendingUserlandUpdates = nil;
                 self.userlandInstallButton.enabled = NO;
                 self.userlandSubtitle.textColor = [NSColor systemGreenColor];
@@ -3557,6 +3733,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     [self postNotification:@"UniXNU 用户态组件已更新"
                                       body:[NSString stringWithFormat:@"已完成 %lu 项组件安装并立即生效，无需重启。", (unsigned long)installedCount]];
                 }
+            }
+            if (!errMsg && !selfUpdated && self.continueKernelUpdateAfterUserland) {
+                self.continueKernelUpdateAfterUserland = NO;
+                [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self startUpdate:nil];
+                });
             }
         });
     });
@@ -4493,6 +4676,7 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
         NSArray *ups = ([j isKindOfClass:[NSDictionary class]] && [j[@"userland_updates"] isKindOfClass:[NSArray class]])
             ? j[@"userland_updates"] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if ([j isKindOfClass:[NSDictionary class]]) self.officialChangelogJson = j;
             self.officialUserlandUpdates = ups;
             [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
         });
@@ -5870,6 +6054,55 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
     if (self.busy || !self.manifest) return;
     NSString *urlStr = self.manifest[@"url"];
     if (!urlStr.length) return;
+
+    // Kernel-coupled mandatory userland enforcement: when a kernel major update declares
+    // required_userland items that are missing or below min_version, install them first!
+    NSMutableArray<NSDictionary *> *mandatoryReady = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *mandatoryUnbuilt = [NSMutableArray array];
+    for (NSDictionary *uItem in self.pendingUserlandUpdates) {
+        if ([uItem[@"mandatory_with_kernel"] boolValue]) {
+            if ([uItem[@"kind"] isEqualToString:@"workflow_dispatch"]) {
+                [mandatoryUnbuilt addObject:uItem];
+            } else {
+                [mandatoryReady addObject:uItem];
+            }
+        }
+    }
+    if (mandatoryUnbuilt.count > 0) {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSDictionary *u in mandatoryUnbuilt) [names addObject:(u[@"name"] ?: u[@"id"] ?: @"组件")];
+        NSAlert *blockAlert = [[NSAlert alloc] init];
+        blockAlert.alertStyle = NSAlertStyleWarning;
+        blockAlert.messageText = @"此内核大更新要求先构建配套用户态组件";
+        blockAlert.informativeText = [NSString stringWithFormat:
+            @"为避免内核与用户态版本不匹配，以下必装组件需先在你的个人仓库完成云端构建并安装：\n\n• %@\n\n点击「立即触发构建」将自动为你启动构建，完成后再点「检查更新」即可一并更新。",
+            [names componentsJoinedByString:@"\n• "]];
+        [blockAlert addButtonWithTitle:@"立即触发构建"];
+        [blockAlert addButtonWithTitle:@"取消"];
+        if ([blockAlert runModal] == NSAlertFirstButtonReturn) {
+            [self installSelectedUserlandItems:mandatoryUnbuilt];
+        }
+        return;
+    }
+    if (mandatoryReady.count > 0) {
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (NSDictionary *u in mandatoryReady) {
+            NSString *r = [u[@"mandatory_reason"] isKindOfClass:[NSString class]] ? u[@"mandatory_reason"] : @"内核配套更新";
+            [lines addObject:[NSString stringWithFormat:@"• %@（%@）", u[@"name"] ?: u[@"id"] ?: @"组件", r]];
+        }
+        NSAlert *mAlert = [[NSAlert alloc] init];
+        mAlert.alertStyle = NSAlertStyleInformational;
+        mAlert.messageText = [NSString stringWithFormat:@"此内核大更新需同步更新 %lu 项配套用户态组件", (unsigned long)mandatoryReady.count];
+        mAlert.informativeText = [NSString stringWithFormat:
+            @"本次更新将先自动安装以下必装配套组件，完成后自动继续更新内核：\n\n%@",
+            [lines componentsJoinedByString:@"\n"]];
+        [mAlert addButtonWithTitle:@"一并更新"];
+        [mAlert addButtonWithTitle:@"取消"];
+        if ([mAlert runModal] != NSAlertFirstButtonReturn) return;
+        self.continueKernelUpdateAfterUserland = YES;
+        [self installSelectedUserlandItems:mandatoryReady];
+        return;
+    }
 
     if (self.dryRunSwitch.state == NSControlStateValueOff && kernelSupportsOtaFlash()) {
         BOOL ok = NO, tgtUnboot = NO;

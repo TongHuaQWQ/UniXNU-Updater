@@ -1167,6 +1167,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSString *upstreamLatestNotes;
 @property (strong) NSString *upstreamMainSha;
 @property (strong) NSDictionary *upstreamChangelogJson;
+@property (strong) NSArray *officialUserlandUpdates;
 @property (strong) NSArray<NSDictionary *> *ghSuccessfulRuns;
 @property (assign) BOOL forceRollbackSelection;
 @property (strong) NSString *lastActiveRunId;
@@ -1469,7 +1470,10 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [rep appendFormat:@"channel: %@\n", chName];
         [rep appendFormat:@"auto_check_enabled: %@\n", [self isAutoCheckEnabled] ? @"yes (6h)" : @"no"];
         [rep appendFormat:@"upstream_catalog_loaded: %@\n", self.upstreamCatalogJson ? @"yes (ed25519-verified)" : @"no"];
-        [rep appendFormat:@"upstream_repo: %@\n", kDefaultUpstreamRepo];
+        [rep appendFormat:@"upstream_repo_configured: %@\n", [self ghUpstreamRepo]];
+        [rep appendFormat:@"upstream_repo_default: %@\n", kDefaultUpstreamRepo];
+        [rep appendFormat:@"upstream_changelog_loaded: %@\n", self.upstreamChangelogJson ? @"yes" : @"no"];
+        [rep appendFormat:@"official_userland_updates_loaded: %@\n", self.officialUserlandUpdates ? @"yes" : @"no"];
         [rep appendFormat:@"user_repo: %@\n", [self ghUserRepo].length ? [self ghUserRepo] : @"<unset>"];
         [rep appendFormat:@"pat_configured: %@\n", loadGitHubPAT().length > 0 ? @"yes (redacted)" : @"no"];
         NSString *sepBackend = nil, *sepDiag = nil;
@@ -1957,6 +1961,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     // in every channel, independent of the personal repo/PAT or a successful CI run.
     if ([self.upstreamChangelogJson isKindOfClass:[NSDictionary class]]) {
         appendItems(self.upstreamChangelogJson[@"userland_updates"]);
+    }
+    if ([self.officialUserlandUpdates isKindOfClass:[NSArray class]]) {
+        appendItems(self.officialUserlandUpdates);
     }
 
     if (combined.count == 0) {
@@ -4320,6 +4327,47 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }] resume];
 }
 
+- (void)fetchOfficialUserlandChangelog {
+    // 官方设备仓的用户态组件清单与个人 Fork/PAT、用户自定义上游无关。
+    // 单独拉取官方 ota-changelog.json 并验签，确保「其他可用更新」里的
+    // 旋转/SEP/Gunyah/灵动岛条目在任何通道/仓库配置下都能出现。
+    NSString *rawUrl = [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/main/ota-changelog.json", kDefaultUpstreamRepo];
+    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:rawUrl]
+                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                    timeoutInterval:12.0];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) return;
+        BOOL trusted = YES;
+        uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+        if (loadTrustedEd25519PubKey32(edPub, NULL)) {
+            __block NSString *sig = nil;
+            NSString *sigUrl = [rawUrl stringByAppendingString:@".sig"];
+            NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrl]
+                                                  cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                              timeoutInterval:10.0];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                if (!se && sd && shr.statusCode == 200) {
+                    sig = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                }
+                dispatch_semaphore_signal(sem);
+            }] resume];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            trusted = (sig.length > 0 && verifyEd25519ManifestSignature(data, sig, edPub));
+        }
+        if (!trusted) return;
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *ups = ([j isKindOfClass:[NSDictionary class]] && [j[@"userland_updates"] isKindOfClass:[NSArray class]])
+            ? j[@"userland_updates"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.officialUserlandUpdates = ups;
+            [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+        });
+    }] resume];
+}
+
 - (void)checkGitHubActionsUpdateNotify:(BOOL)shouldNotify {
     NSString *repo = [self ghUserRepo];
     NSString *pat  = loadGitHubPAT();
@@ -5581,13 +5629,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     BOOL isUserTriggered = (sender != nil);
     // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release
     [self fetchUpdaterSelfUpdateNotify:!isUserTriggered];
-    // 公开的 ota-changelog.json 不依赖个人仓库/PAT：没有配置个人 GitHub 时也拉取一次，
-    // 这样「其他可用更新」里的用户态组件（旋转/SEP/Gunyah/灵动岛）仍然可见。
-    if (![self isGitHubChannelSelected] || [self ghUserRepo].length == 0 || loadGitHubPAT().length == 0) {
-        [self fetchUpstreamChangelogWithPAT:@"" completion:^(NSString *ver, NSString *notes) {
-            (void)ver; (void)notes;
-        }];
-    }
+    // 官方用户态组件清单独立于个人仓库/PAT/自定义上游，任何通道都刷新一次，
+    // 这样「其他可用更新」里的旋转/SEP/Gunyah/灵动岛不会因个人配置或构建失败而消失。
+    [self fetchOfficialUserlandChangelog];
 
     if ([self isLocalBuildChannelSelected]) {
         [self checkLocalBuildStatusInteractive:isUserTriggered];

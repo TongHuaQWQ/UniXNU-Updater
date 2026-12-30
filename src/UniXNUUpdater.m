@@ -2761,6 +2761,28 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                         (void)runRootBinary(auth, "/usr/bin/install", instGuardArgs);
                     }
                 }
+                // Ensure /System/Volumes/Data/Library/Apple is a real writable directory
+                // (not a symlink to read-only /System/Library/Templates/Data/Library/Apple)
+                // so system_installd can create InstallerSandboxes for Apple pkgs (e.g. Xcode components).
+                NSString *dataLibApple = @"/System/Volumes/Data/Library/Apple";
+                NSString *tmplLibApple = @"/System/Library/Templates/Data/Library/Apple";
+                NSDictionary *laAttrs = [fm attributesOfItemAtPath:dataLibApple error:nil];
+                if ([[laAttrs fileType] isEqualToString:NSFileTypeSymbolicLink] &&
+                    [fm fileExistsAtPath:tmplLibApple]) {
+                    NSString *realTmp = @"/System/Volumes/Data/Library/Apple.unixnu_tmp";
+                    char *rmTmpArgs[] = { "-rf", (char *)realTmp.fileSystemRepresentation, NULL };
+                    (void)runRootBinary(auth, "/bin/rm", rmTmpArgs);
+                    char *cpArgs[] = { "-a", (char *)tmplLibApple.fileSystemRepresentation, (char *)realTmp.fileSystemRepresentation, NULL };
+                    if (runRootBinary(auth, "/bin/cp", cpArgs) == errAuthorizationSuccess &&
+                        [fm fileExistsAtPath:[realTmp stringByAppendingPathComponent:@"System/Library/InstallerSandboxes"]]) {
+                        char *rmLinkArgs[] = { "-f", (char *)dataLibApple.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/rm", rmLinkArgs);
+                        char *mvArgs[] = { (char *)realTmp.fileSystemRepresentation, (char *)dataLibApple.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/bin/mv", mvArgs);
+                    } else {
+                        (void)runRootBinary(auth, "/bin/rm", rmTmpArgs);
+                    }
+                }
 
                 // Anti-duplication Lock 3 & Anti-drop: update persistent trust-registry.json by component key
                 NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];

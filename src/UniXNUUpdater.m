@@ -5,10 +5,12 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Security/Authorization.h>
 #import <Security/AuthorizationTags.h>
 #import <Security/Security.h>
 #import <mach-o/loader.h>
+#import <signal.h>
 #import <stdatomic.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
@@ -1209,6 +1211,20 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSTextField   *configExpiryField;
 @property (strong) NSTextField   *slotStatusLabel;
 @property (strong) NSSwitch      *dryRunSwitch;
+
+@property (assign) NSInteger      lastChannelIndex;
+@property (strong) NSTask        *localBuildTask;
+@property (strong) NSPipe        *localBuildPipe;
+@property (strong) NSMutableString *localBuildLineBuf;
+@property (strong) NSString      *localBuildLogPath;
+@property (strong) NSDictionary  *localBuildProbeJson;
+@property (strong) NSString      *localBuildArtifactPath;
+@property (strong) NSString      *localBuildArtifactSha256;
+@property (strong) NSString      *localBuildArtifactVer;
+@property (assign) BOOL           localBuildRunning;
+@property (assign) BOOL           localBuildCancelled;
+@property (assign) IOPMAssertionID localBuildSleepAssertion;
+@property (strong) NSPanel       *localBuildSetupSheet;
 @end
 
 @implementation UniXNUUpdaterApp {
@@ -1363,12 +1379,16 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 }
 
 - (BOOL)isGitHubChannelSelected {
-    if (!self.localChannelUnlocked) return YES;
-    return self.channelPopup.indexOfSelectedItem >= 1;
+    NSInteger idx = self.channelPopup.indexOfSelectedItem;
+    return (idx == 1 || idx == 2);
 }
 
 - (BOOL)isFastTrackSelected {
     return self.channelPopup.indexOfSelectedItem == 2;
+}
+
+- (BOOL)isLocalBuildChannelSelected {
+    return self.channelPopup.indexOfSelectedItem == 3;
 }
 
 - (BOOL)isAutoCheckEnabled {
@@ -1444,7 +1464,9 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         NSMutableString *rep = [NSMutableString string];
         [rep appendFormat:@"# UniXNU Updater 脱敏诊断报告 (%@)\n", ts];
         [rep appendFormat:@"app_version: %@\n", appBundleVersionString()];
-        [rep appendFormat:@"channel: %@\n", [self isGitHubChannelSelected] ? ([self isFastTrackSelected] ? @"github-fast" : @"github-stable") : @"local-lan"];
+        NSString *chName = [self isLocalBuildChannelSelected] ? @"local-xcode-build"
+                         : ([self isGitHubChannelSelected] ? ([self isFastTrackSelected] ? @"github-fast" : @"github-stable") : @"local-lan");
+        [rep appendFormat:@"channel: %@\n", chName];
         [rep appendFormat:@"auto_check_enabled: %@\n", [self isAutoCheckEnabled] ? @"yes (6h)" : @"no"];
         [rep appendFormat:@"upstream_catalog_loaded: %@\n", self.upstreamCatalogJson ? @"yes (ed25519-verified)" : @"no"];
         [rep appendFormat:@"upstream_repo: %@\n", kDefaultUpstreamRepo];
@@ -1775,16 +1797,19 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
     [self.channelPopup addItemsWithTitles:@[
         self.localChannelUnlocked ? @"本地局域网源 (开发)" : @"本地局域网源 (已锁定)",
         @"稳定版 · Releases + 清单",
-        @"快更版 · GitHub 标签/Linux"
+        @"快更版 · GitHub 标签/Linux",
+        @"本机编译 · Xcode 增量构建"
     ]];
     NSInteger savedCh = [[NSUserDefaults standardUserDefaults] integerForKey:@"otaChannelIndex"];
     if (!self.localChannelUnlocked) {
         [self.channelPopup itemAtIndex:0].enabled = NO;
-        [self.channelPopup selectItemAtIndex:(savedCh == 2 ? 2 : 1)];
+        NSInteger idx = (savedCh >= 1 && savedCh <= 3) ? savedCh : 1;
+        [self.channelPopup selectItemAtIndex:idx];
     } else {
-        NSInteger idx = (savedCh >= 0 && savedCh <= 2) ? savedCh : 1;
+        NSInteger idx = (savedCh >= 0 && savedCh <= 3) ? savedCh : 1;
         [self.channelPopup selectItemAtIndex:idx];
     }
+    self.lastChannelIndex = self.channelPopup.indexOfSelectedItem;
     self.channelPopup.target = self;
     self.channelPopup.action = @selector(channelChanged:);
     [cc addSubview:self.channelPopup];
@@ -1974,6 +1999,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
                     item = mut;
                 }
             }
+        } else if ([kind isEqualToString:@"workflow_dispatch"]) {
+            NSString *wf = item[@"workflow"] ?: @"";
+            if (wf.length == 0) continue;
         } else if ([kind isEqualToString:@"bundle_stage"]) {
             NSString *artId = [NSString stringWithFormat:@"%@", item[@"artifact_id"] ?: @""];
             NSString *stagedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"stagedMetalV2ArtifactId"] ?: @"";
@@ -2039,15 +2067,21 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     }
 
     BOOL allStageOnly = YES;
+    BOOL allDispatchOnly = YES;
+    BOOL hasDispatch = NO;
     BOOL hasSelfUpdate = NO;
     for (NSDictionary *item in pending) {
         NSString *k = item[@"kind"] ?: @"file";
         if (![k isEqualToString:@"bundle_stage"]) allStageOnly = NO;
+        if (![k isEqualToString:@"workflow_dispatch"]) allDispatchOnly = NO;
+        if ([k isEqualToString:@"workflow_dispatch"]) hasDispatch = YES;
         if ([k isEqualToString:@"app_self_update"]) hasSelfUpdate = YES;
     }
     if (pending.count == 1) {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"其他可用更新", firstName];
-        if (hasSelfUpdate) {
+        if (allDispatchOnly) {
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"个人 Fork 尚未构建 · 点击右侧「触发构建」自动云端编译"];
+        } else if (hasSelfUpdate) {
             self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"版本 %@ · %@ · 更新后自动重启本应用", firstVer, sizeStr];
         } else {
             self.userlandSubtitle.stringValue = allStageOnly
@@ -2056,12 +2090,20 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         }
     } else {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项组件）", (unsigned long)pending.count];
-        self.userlandSubtitle.stringValue = allStageOnly
-            ? [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 校验暂存", firstName, sizeStr]
-            : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 可一键更新", firstName, sizeStr];
+        if (allDispatchOnly) {
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 个人 Fork 尚未构建，可一键云端编译", firstName];
+        } else if (hasDispatch) {
+            self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 含待云端构建组件，点 ⓘ 可分别勾选", firstName];
+        } else {
+            self.userlandSubtitle.stringValue = allStageOnly
+                ? [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 校验暂存", firstName, sizeStr]
+                : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 可一键更新", firstName, sizeStr];
+        }
     }
     self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
-    self.userlandInstallButton.title = allStageOnly ? @"下载校验" : (hasSelfUpdate && pending.count == 1 ? @"立即更新" : @"立即安装");
+    self.userlandInstallButton.title = allDispatchOnly
+        ? @"触发构建"
+        : (allStageOnly ? @"下载校验" : (hasSelfUpdate && pending.count == 1 ? @"立即更新" : @"立即安装"));
     self.userlandInstallButton.enabled = !self.userlandBusy;
     [self setUserlandCardVisible:YES];
 }
@@ -2070,12 +2112,17 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     NSUInteger selCount = 0;
     int64_t selBytes = 0;
     BOOL allStage = YES;
+    BOOL allDispatch = YES;
+    BOOL hasDispatch = NO;
     NSArray<NSDictionary *> *items = self.pendingUserlandUpdates;
     for (NSUInteger i = 0; i < self.userlandSheetCheckboxes.count && i < items.count; i++) {
         if (self.userlandSheetCheckboxes[i].state == NSControlStateValueOn) {
             selCount++;
             selBytes += [items[i][@"size_bytes"] longLongValue];
-            if (![items[i][@"kind"] isEqualToString:@"bundle_stage"]) allStage = NO;
+            NSString *k = items[i][@"kind"] ?: @"file";
+            if (![k isEqualToString:@"bundle_stage"]) allStage = NO;
+            if (![k isEqualToString:@"workflow_dispatch"]) allDispatch = NO;
+            if ([k isEqualToString:@"workflow_dispatch"]) hasDispatch = YES;
         }
     }
     if (selCount == 0) {
@@ -2086,8 +2133,12 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *sizeStr = selBytes >= 1048576
             ? [NSString stringWithFormat:@"%.1f MB", (double)selBytes / 1048576.0]
             : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)selBytes / 1024.0)];
-        self.userlandSheetSummaryLabel.stringValue = [NSString stringWithFormat:@"已选 %lu 项 · 共 %@", (unsigned long)selCount, sizeStr];
-        self.userlandSheetInstallButton.title = allStage ? @"下载校验" : @"立即安装";
+        self.userlandSheetSummaryLabel.stringValue = allDispatch
+            ? [NSString stringWithFormat:@"已选 %lu 项 · 将触发个人仓库云端构建", (unsigned long)selCount]
+            : [NSString stringWithFormat:@"已选 %lu 项 · 共 %@", (unsigned long)selCount, sizeStr];
+        self.userlandSheetInstallButton.title = allDispatch
+            ? @"触发构建"
+            : (hasDispatch ? @"安装并构建" : (allStage ? @"下载校验" : @"立即安装"));
         self.userlandSheetInstallButton.enabled = !self.userlandBusy;
     }
 }
@@ -2163,9 +2214,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSView *row = [[FlippedClipDocumentView alloc] initWithFrame:NSMakeRect(0, y, svW - 14.0, rowH)];
 
         BOOL isLocalDev = [item[@"local_dev_override"] boolValue];
+        BOOL isDefUnchecked = [item[@"default_unchecked"] boolValue];
+        BOOL isWfDispatch = [item[@"kind"] isEqualToString:@"workflow_dispatch"];
         NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(userlandSheetCheckboxChanged:)];
         cb.frame = NSMakeRect(12, 32, 20, 20);
-        cb.state = isLocalDev ? NSControlStateValueOff : NSControlStateValueOn;
+        cb.state = (isLocalDev || isDefUnchecked) ? NSControlStateValueOff : NSControlStateValueOn;
         cb.tag = (NSInteger)i;
         [row addSubview:cb];
         [cbs addObject:cb];
@@ -2183,9 +2236,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *name = item[@"name"] ?: @"组件";
         NSString *ver  = item[@"version"] ?: @"";
         int64_t bytes = [item[@"size_bytes"] longLongValue];
-        NSString *szStr = bytes >= 1048576
-            ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / 1048576.0]
-            : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
+        NSString *szStr = isWfDispatch
+            ? @"云端构建"
+            : (bytes >= 1048576
+                ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / 1048576.0]
+                : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)]);
 
         CGFloat textX = 82.0, textW = (svW - 14.0) - textX - 12.0;
         NSTextField *nameL = [NSTextField labelWithString:name];
@@ -2203,7 +2258,7 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSTextField *metaL = [NSTextField labelWithString:metaStr];
         metaL.frame = NSMakeRect(textX, 29, textW, 15);
         metaL.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        metaL.textColor = isLocalDev ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
+        metaL.textColor = (isLocalDev || isWfDispatch) ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
         metaL.lineBreakMode = NSLineBreakByTruncatingTail;
         [row addSubview:metaL];
 
@@ -2413,7 +2468,17 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (IBAction)installUserlandUpdates:(id)sender {
     if (self.userlandBusy || self.pendingUserlandUpdates.count == 0) return;
-    [self installSelectedUserlandItems:[self.pendingUserlandUpdates copy]];
+    NSMutableArray<NSDictionary *> *defaultChosen = [NSMutableArray array];
+    for (NSDictionary *it in self.pendingUserlandUpdates) {
+        if (![it[@"local_dev_override"] boolValue] && ![it[@"default_unchecked"] boolValue]) {
+            [defaultChosen addObject:it];
+        }
+    }
+    if (defaultChosen.count == 0) {
+        [self showUserlandDetails:sender];
+        return;
+    }
+    [self installSelectedUserlandItems:defaultChosen];
 }
 
 - (void)installSelectedUserlandItems:(NSArray<NSDictionary *> *)selectedItems {
@@ -2422,7 +2487,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     BOOL isGitHubMode = [self isGitHubChannelSelected];
     BOOL needsRootAuth = NO;
     for (NSDictionary *item in items) {
-        if (![item[@"kind"] isEqualToString:@"bundle_stage"]) { needsRootAuth = YES; break; }
+        NSString *k = item[@"kind"] ?: @"file";
+        if ([k isEqualToString:@"workflow_dispatch"]) continue;
+        if (![k isEqualToString:@"bundle_stage"]) { needsRootAuth = YES; break; }
         if (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
             self.dryRunSwitch.state == NSControlStateValueOff) {
             needsRootAuth = YES; break;
@@ -2430,7 +2497,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     }
     self.userlandBusy = YES;
     self.userlandInstallButton.enabled = NO;
-    self.userlandInstallButton.title = needsRootAuth ? @"授权中…" : @"下载中…";
+    self.userlandInstallButton.title = needsRootAuth ? @"授权中…" : @"处理中…";
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         AuthorizationRef auth = NULL;
@@ -2465,6 +2532,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSString *errMsg = nil;
         NSUInteger installedCount = 0;
         NSUInteger stagedCount = 0;
+        NSUInteger dispatchedCount = 0;
         BOOL selfUpdated = NO;
         NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
 
@@ -2476,6 +2544,57 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *mode = item[@"mode"] ?: @"0755";
             NSString *svc = item[@"restart_service"] ?: @"";
             NSString *kind = item[@"kind"] ?: @"file";
+            if ([kind isEqualToString:@"workflow_dispatch"]) {
+                NSString *wf = item[@"workflow"] ?: @"";
+                NSString *repo = [self ghUserRepo];
+                NSString *up = [self ghUpstreamRepo];
+                NSString *pat = loadGitHubPAT();
+                if (!repo.length || !pat.length || !wf.length) {
+                    errMsg = [NSString stringWithFormat:@"触发 %@ 失败：请先配置个人 GitHub 仓库与 PAT", name];
+                    break;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.userlandInstallButton.title = @"触发中…";
+                    self.userlandSubtitle.textColor = [NSColor systemOrangeColor];
+                    self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"正在同步上游并触发 %@ 云端构建…", name];
+                });
+                if (![repo.lowercaseString isEqualToString:up.lowercaseString]) {
+                    dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
+                    NSString *syncUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/merge-upstream", repo];
+                    NSMutableURLRequest *sreq = [self githubRequest:syncUrl method:@"POST" pat:pat];
+                    [sreq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+                    sreq.HTTPBody = [@"{\"branch\":\"main\"}" dataUsingEncoding:NSUTF8StringEncoding];
+                    [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                        (void)d; (void)r; (void)e;
+                        dispatch_semaphore_signal(ssem);
+                    }] resume];
+                    dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+                }
+                dispatch_semaphore_t dsem = dispatch_semaphore_create(0);
+                __block NSInteger dispCode = 0;
+                NSString *dispUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/actions/workflows/%@/dispatches", repo, wf];
+                NSMutableURLRequest *dreq = [self githubRequest:dispUrl method:@"POST" pat:pat];
+                [dreq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+                NSDictionary *wfInputs = [item[@"workflow_inputs"] isKindOfClass:[NSDictionary class]] ? item[@"workflow_inputs"] : @{};
+                NSDictionary *body = @{ @"ref": @"main", @"inputs": wfInputs };
+                dreq.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+                [[[NSURLSession sharedSession] dataTaskWithRequest:dreq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                    (void)d; (void)e;
+                    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+                    dispCode = hr.statusCode;
+                    dispatch_semaphore_signal(dsem);
+                }] resume];
+                dispatch_semaphore_wait(dsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+                if (dispCode == 204 || dispCode == 200) {
+                    dispatchedCount++;
+                    [completedItems addObject:item];
+                    continue;
+                }
+                errMsg = (dispCode == 403)
+                    ? [NSString stringWithFormat:@"触发 %@ 失败 (HTTP 403)：请给 PAT 勾选 Actions: Read and write 权限", name]
+                    : [NSString stringWithFormat:@"触发 %@ 云端构建失败 (HTTP %ld)", name, (long)dispCode];
+                break;
+            }
             BOOL isBundleStage = [kind isEqualToString:@"bundle_stage"];
             BOOL isAppSelfUpdate = [kind isEqualToString:@"app_self_update"];
             BOOL isAppZip = [kind isEqualToString:@"app_zip"];
@@ -3287,15 +3406,27 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             } else if (remaining.count > 0) {
                 self.pendingUserlandUpdates = remaining;
                 [self refreshUserlandCardUI];
-                NSString *doneNote = (installedCount == 0 && stagedCount > 0)
-                    ? [NSString stringWithFormat:@"已校验暂存 %lu 项，尚余 %lu 项可更新", (unsigned long)stagedCount, (unsigned long)remaining.count]
-                    : [NSString stringWithFormat:@"已完成 %lu 项，尚余 %lu 项可更新", (unsigned long)(installedCount + stagedCount), (unsigned long)remaining.count];
-                [self postNotification:@"UniXNU 部分组件已更新" body:doneNote];
+                NSString *doneNote = nil;
+                if (dispatchedCount > 0 && (installedCount + stagedCount) == 0) {
+                    doneNote = [NSString stringWithFormat:@"已触发 %lu 项组件云端构建，约 3–8 分钟后点「检查更新」即可安装", (unsigned long)dispatchedCount];
+                    self.userlandSubtitle.textColor = [NSColor systemGreenColor];
+                    self.userlandSubtitle.stringValue = doneNote;
+                } else {
+                    doneNote = (installedCount == 0 && stagedCount > 0)
+                        ? [NSString stringWithFormat:@"已校验暂存 %lu 项，尚余 %lu 项可更新", (unsigned long)stagedCount, (unsigned long)remaining.count]
+                        : [NSString stringWithFormat:@"已完成 %lu 项，尚余 %lu 项可更新", (unsigned long)(installedCount + stagedCount + dispatchedCount), (unsigned long)remaining.count];
+                }
+                [self postNotification:@"UniXNU 组件任务已处理" body:doneNote];
             } else {
                 self.pendingUserlandUpdates = nil;
                 self.userlandInstallButton.enabled = NO;
                 self.userlandSubtitle.textColor = [NSColor systemGreenColor];
-                if (installedCount == 0 && stagedCount > 0) {
+                if (dispatchedCount > 0 && installedCount == 0 && stagedCount == 0) {
+                    self.userlandInstallButton.title = @"构建中…";
+                    self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"✓ 已触发 %lu 项组件云端构建，约 3–8 分钟后点「检查更新」即可安装", (unsigned long)dispatchedCount];
+                    [self postNotification:@"UniXNU 组件云端构建已启动"
+                                      body:[NSString stringWithFormat:@"已为你的个人仓库触发 %lu 项组件构建，完成后点「检查更新」即可一键安装。", (unsigned long)dispatchedCount]];
+                } else if (installedCount == 0 && stagedCount > 0) {
                     self.userlandInstallButton.title = @"已暂存";
                     self.userlandSubtitle.stringValue = @"✓ 已校验并暂存 NativeAdrenoMetalV2.bundle（需配套 gpuaddon + trustcache 打包）";
                     [self postNotification:@"UniXNU GPU 组件已暂存"
@@ -3318,8 +3449,17 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (void)updateChannelUI {
     BOOL gh = [self isGitHubChannelSelected];
-    self.cloudBuildButton.hidden = !gh;
-    self.historyButton.enabled = gh && (self.ghSuccessfulRuns.count > 0);
+    BOOL lb = [self isLocalBuildChannelSelected];
+    if (lb) {
+        self.cloudBuildButton.hidden = NO;
+        self.cloudBuildButton.title = self.localBuildLogPath.length ? @"查看日志" : @"本机设置";
+        self.cloudBuildButton.enabled = YES;
+        self.historyButton.enabled = NO;
+    } else {
+        self.cloudBuildButton.title = @"云端构建";
+        self.cloudBuildButton.hidden = !gh;
+        self.historyButton.enabled = gh && (self.ghSuccessfulRuns.count > 0);
+    }
 }
 
 - (IBAction)closeVersionInfoSheet:(id)sender {
@@ -3558,6 +3698,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)openGitHubConfig:(id)sender {
+    if ([self isLocalBuildChannelSelected]) {
+        [self openLocalBuildConfig:sender];
+        return;
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"配置个人 GitHub Actions 更新源";
     NSString *sepBackend = nil, *sepDiag = nil;
@@ -3773,13 +3917,26 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)channelChanged:(id)sender {
-    if (!self.localChannelUnlocked && self.channelPopup.indexOfSelectedItem == 0) {
-        [self.channelPopup selectItemAtIndex:1];
-        self.progressLabel.textColor = [NSColor secondaryLabelColor];
-        self.progressLabel.stringValue = @"本地局域网通道已默认锁定，请在稳定版 / 快更版之间切换";
+    NSInteger targetIdx = self.channelPopup.indexOfSelectedItem;
+    if (self.localBuildRunning) {
+        [self.channelPopup selectItemAtIndex:self.lastChannelIndex];
+        self.progressLabel.textColor = [NSColor systemOrangeColor];
+        self.progressLabel.stringValue = @"本机编译正在进行中，请等待完成或先点击「取消编译」";
         return;
     }
-    [[NSUserDefaults standardUserDefaults] setInteger:self.channelPopup.indexOfSelectedItem forKey:@"otaChannelIndex"];
+    if (!self.localChannelUnlocked && targetIdx == 0) {
+        [self.channelPopup selectItemAtIndex:1];
+        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+        self.progressLabel.stringValue = @"本地局域网通道已默认锁定，请在稳定版 / 快更版 / 本机编译之间切换";
+        return;
+    }
+    if (targetIdx == 3) {
+        [self stopCloudBuildPolling];
+        [self handleSwitchToLocalBuildChannel];
+        return;
+    }
+    self.lastChannelIndex = targetIdx;
+    [[NSUserDefaults standardUserDefaults] setInteger:targetIdx forKey:@"otaChannelIndex"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self updateChannelUI];
     if (![self isGitHubChannelSelected]) {
@@ -4620,21 +4777,42 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         @"https://api.github.com/repos/%@/actions/workflows/build-apple-auth-store.yml/runs?status=success&per_page=1",
         repo];
     NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    void (^offerDispatchAuthIfMissing)(void) = ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL allPresent = [fm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+                          [fm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
+                          [fm fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
+        if (allPresent) return;
+        NSDictionary *dispItem = @{
+            @"id": @"apple-auth-store",
+            @"name": @"AppleAuthStore 认证组件（Apple ID / App Store / iCloud）",
+            @"category": @"sep",
+            @"version": @"个人 Fork 尚未构建",
+            @"kind": @"workflow_dispatch",
+            @"workflow": @"build-apple-auth-store.yml",
+            @"workflow_inputs": @{ @"platform": @"macos", @"pagesize": @"16384" },
+            @"size_bytes": @0,
+            @"notes": @"你的个人 Fork 尚未跑过 build-apple-auth-store.yml。勾选后点「触发构建」自动同步上游并编译三件套，约 4 分钟后点「检查更新」即可一键安装。",
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self mergeStandaloneUserlandItem:dispItem baseUserland:existing];
+        });
+    };
     [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) return;
+        if (err || !data || hr.statusCode != 200) { offerDispatchAuthIfMissing(); return; }
         NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
         NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
         NSNumber *runId = run[@"id"];
-        if (!runId) return;
+        if (!runId) { offerDispatchAuthIfMissing(); return; }
 
         NSString *artUrl = [NSString stringWithFormat:
             @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
         NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
         [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
             NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
-            if (aerr || !ad || ahr.statusCode != 200) return;
+            if (aerr || !ad || ahr.statusCode != 200) { offerDispatchAuthIfMissing(); return; }
             NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
             NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
             NSDictionary *authArt = nil;
@@ -4645,7 +4823,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     authArt = a; break;
                 }
             }
-            if (!authArt || ![authArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
+            if (!authArt || ![authArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
+                offerDispatchAuthIfMissing();
+                return;
+            }
             NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
             NSDictionary *authItem = @{
                 @"id": @"apple-auth-store",
@@ -4677,21 +4858,38 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         @"https://api.github.com/repos/%@/actions/workflows/build-nativemetal-v2.yml/runs?status=success&per_page=1",
         repo];
     NSMutableURLRequest *r = [self githubRequest:runsUrl method:@"GET" pat:pat];
+    void (^offerDispatchGpuIfMissing)(void) = ^{
+        if (activeSystemMetalV2ExecPath(@"Contents/MacOS/NativeAdrenoMetalV2") != nil) return;
+        NSDictionary *dispItem = @{
+            @"id": @"nativemetal-v2",
+            @"name": @"NativeAdrenoMetalV2 GPU 驱动",
+            @"category": @"gpu",
+            @"version": @"个人 Fork 尚未构建",
+            @"kind": @"workflow_dispatch",
+            @"workflow": @"build-nativemetal-v2.yml",
+            @"workflow_inputs": @{},
+            @"size_bytes": @0,
+            @"notes": @"你的个人 Fork 尚未跑过 build-nativemetal-v2.yml。勾选后点「触发构建」自动编译最新 Adreno 732 Metal 驱动，完成后点「检查更新」即可安装。",
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self mergeStandaloneUserlandItem:dispItem baseUserland:existing];
+        });
+    };
     [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        if (err || !data || hr.statusCode != 200) return;
+        if (err || !data || hr.statusCode != 200) { offerDispatchGpuIfMissing(); return; }
         NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         NSArray *runs = [j isKindOfClass:[NSDictionary class]] ? j[@"workflow_runs"] : nil;
         NSDictionary *run = (runs.count > 0 && [runs[0] isKindOfClass:[NSDictionary class]]) ? runs[0] : nil;
         NSNumber *runId = run[@"id"];
-        if (!runId) return;
+        if (!runId) { offerDispatchGpuIfMissing(); return; }
 
         NSString *artUrl = [NSString stringWithFormat:
             @"https://api.github.com/repos/%@/actions/runs/%@/artifacts", repo, runId];
         NSMutableURLRequest *ar = [self githubRequest:artUrl method:@"GET" pat:pat];
         [[[NSURLSession sharedSession] dataTaskWithRequest:ar completionHandler:^(NSData *ad, NSURLResponse *aresp, NSError *aerr) {
             NSHTTPURLResponse *ahr = (NSHTTPURLResponse *)aresp;
-            if (aerr || !ad || ahr.statusCode != 200) return;
+            if (aerr || !ad || ahr.statusCode != 200) { offerDispatchGpuIfMissing(); return; }
             NSDictionary *aj = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
             NSArray *arts = [aj isKindOfClass:[NSDictionary class]] ? aj[@"artifacts"] : nil;
             NSDictionary *metalArt = nil;
@@ -4702,7 +4900,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     metalArt = a; break;
                 }
             }
-            if (!metalArt || ![metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) return;
+            if (!metalArt || ![metalArt[@"archive_download_url"] isKindOfClass:[NSString class]]) {
+                offerDispatchGpuIfMissing();
+                return;
+            }
             NSString *sha7 = [(run[@"head_sha"] ?: @"") substringToIndex:MIN((NSUInteger)7, [(run[@"head_sha"] ?: @"") length])];
             NSDictionary *gpuItem = @{
                 @"name": @"NativeAdrenoMetalV2 驱动包",
@@ -4781,6 +4982,14 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 // ── One-Click Cloud Sync + Trigger GitHub Actions Build ─────────────────────
 
 - (IBAction)triggerCloudBuild:(id)sender {
+    if ([self isLocalBuildChannelSelected]) {
+        if (self.localBuildLogPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:self.localBuildLogPath]) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.localBuildLogPath]];
+        } else {
+            [self openLocalBuildConfig:sender];
+        }
+        return;
+    }
     if (self.busy) return;
     NSString *repo = [self ghUserRepo];
     NSString *up   = [self ghUpstreamRepo];
@@ -4991,9 +5200,19 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         }
         NSString *runSha = [json[@"head_sha"] lowercaseString] ?: @"";
         NSString *upSha  = [self.upstreamMainSha lowercaseString] ?: @"";
-        BOOL upstreamAhead = ([self isGitHubChannelSelected] &&
-                              upSha.length >= 7 && runSha.length >= 7 &&
-                              ![upSha isEqualToString:runSha]);
+        NSString *lastVer = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastFlashedVersion"] ?: @"";
+        // Stable channel only prompts when a newer stable catalog/release version exists;
+        // Fast channel tracks main HEAD commit SHA.
+        BOOL upstreamAhead = NO;
+        if ([self isFastTrackSelected]) {
+            upstreamAhead = (upSha.length >= 7 && runSha.length >= 7 && ![upSha isEqualToString:runSha]);
+        } else if ([self isGitHubChannelSelected]) {
+            NSString *stableVer = self.upstreamLatestVersion ?: @"";
+            NSString *installedBase = [[lastVer componentsSeparatedByString:@" "] firstObject] ?: @"";
+            if (stableVer.length > 0 && installedBase.length > 0) {
+                upstreamAhead = (compareSemVer(stableVer, installedBase) == NSOrderedDescending);
+            }
+        }
         if (upstreamAhead) {
             NSString *up7 = [upSha substringToIndex:7];
             NSString *run7 = [runSha substringToIndex:7];
@@ -5050,10 +5269,15 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)checkForUpdate:(id)sender {
-    if (self.busy || self.readyToReboot) return;
+    if (self.busy || self.readyToReboot || self.localBuildRunning) return;
     [self refreshSlotStatus];
     [self.spinner startAnimation:nil];
     BOOL isUserTriggered = (sender != nil);
+
+    if ([self isLocalBuildChannelSelected]) {
+        [self checkLocalBuildStatusInteractive:isUserTriggered];
+        return;
+    }
 
     if ([self isGitHubChannelSelected]) {
         [self checkGitHubActionsUpdateNotify:!isUserTriggered];
@@ -5117,6 +5341,31 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 }
 
 - (IBAction)startUpdate:(id)sender {
+    if ([self isLocalBuildChannelSelected]) {
+        if (self.readyToReboot) {
+            NSTask *task = [[NSTask alloc] init];
+            task.launchPath = @"/usr/bin/osascript";
+            task.arguments = @[@"-e", @"tell application \"System Events\" to restart"];
+            @try { [task launch]; } @catch (NSException *e) {}
+            return;
+        }
+        if (self.localBuildRunning) {
+            [self cancelLocalBuild];
+            return;
+        }
+        if (self.localBuildArtifactPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:self.localBuildArtifactPath]) {
+            [self installLocalBuiltKernel];
+            return;
+        }
+        if ([self.localBuildProbeJson[@"needs_download"] boolValue] ||
+            ![self.localBuildProbeJson[@"xcode"][@"found"] boolValue] ||
+            ![self.localBuildProbeJson[@"brew_found"] boolValue]) {
+            [self handleSwitchToLocalBuildChannel];
+            return;
+        }
+        [self startLocalBuildAction:@"build" cleanBuild:NO];
+        return;
+    }
     if (self.lastFailedRunUrl.length > 0 && !self.manifest) {
         [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:self.lastFailedRunUrl]];
         return;
@@ -5948,11 +6197,13 @@ didFinishDownloadingToURL:(NSURL *)location {
         self.progressBar.doubleValue = pct;
         if ([st isEqualToString:@"writing"]) {
             self.updateButton.title = [NSString stringWithFormat:@"写盘 %.0f%%", pct];
-            self.progressLabel.stringValue = [NSString stringWithFormat:@"正在写入备用槽位 %@… %.1f / %.1f MB",
-                                              slot, done / 1048576.0, total / 1048576.0];
+            NSString *fdesc = [NSString stringWithFormat:@"正在写入备用槽位 %@… %.1f / %.1f MB",
+                               slot, done / 1048576.0, total / 1048576.0];
+            self.progressLabel.stringValue = fdesc;
         } else if ([st isEqualToString:@"verifying"]) {
             self.updateButton.title = [NSString stringWithFormat:@"回读 %.0f%%", pct];
-            self.progressLabel.stringValue = [NSString stringWithFormat:@"正在从 UFS LUN4 回读核验 SHA-256… %.0f%%", pct];
+            NSString *vdesc = [NSString stringWithFormat:@"正在从 UFS LUN4 回读核验 SHA-256… %.0f%%", pct];
+            self.progressLabel.stringValue = vdesc;
         }
     }
 }
@@ -6154,7 +6405,8 @@ didFinishDownloadingToURL:(NSURL *)location {
                 self.updateButton.title = @"重试";
                 self.updateButton.enabled = YES;
                 self.progressLabel.textColor = [NSColor systemRedColor];
-                self.progressLabel.stringValue = [NSString stringWithFormat:@"写盘失败：%@", finalStatus.length ? finalStatus : @"sysctl 拒绝"];
+                NSString *errMsg = [NSString stringWithFormat:@"写盘失败：%@", finalStatus.length ? finalStatus : @"sysctl 拒绝"];
+                self.progressLabel.stringValue = errMsg;
             }
         });
     });
@@ -6169,6 +6421,965 @@ didFinishDownloadingToURL:(NSURL *)location {
         self.updateButton.title = @"重试";
         self.progressLabel.textColor = [NSColor systemRedColor];
         self.progressLabel.stringValue = [NSString stringWithFormat:@"下载失败：%@", error.localizedDescription];
+    }
+}
+
+// ── On-Device Local Build (Xcode Incremental Kernel Build) ──────────────────
+
+- (NSString *)localBuildEngineScriptPath {
+    NSString *res = [[NSBundle mainBundle] pathForResource:@"local-build-engine" ofType:@"py"];
+    if (res.length > 0 && [[NSFileManager defaultManager] isExecutableFileAtPath:res]) {
+        return res;
+    }
+    if (res.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:res]) {
+        return res;
+    }
+    return nil;
+}
+
+- (NSString *)localBuildCustomXcodePath {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:@"localBuildXcodePath"] ?: @"";
+}
+
+- (NSInteger)localBuildJobsPref {
+    return [[NSUserDefaults standardUserDefaults] integerForKey:@"localBuildJobs"];
+}
+
+- (void)releaseLocalBuildSleepAssertion {
+    if (self.localBuildSleepAssertion != 0) {
+        IOPMAssertionRelease(self.localBuildSleepAssertion);
+        self.localBuildSleepAssertion = 0;
+    }
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    if (self.localBuildTask && self.localBuildTask.isRunning) {
+        pid_t pid = self.localBuildTask.processIdentifier;
+        [self.localBuildTask terminate];
+        if (pid > 1) kill(-pid, SIGTERM);
+    }
+    [self releaseLocalBuildSleepAssertion];
+}
+
+- (void)probeLocalBuildWithCompletion:(void (^)(NSDictionary * _Nullable info, NSString * _Nullable err))done {
+    NSString *script = [self localBuildEngineScriptPath];
+    if (!script.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (done) done(nil, @"App 包内缺少 local-build-engine.py，请重新编译安装 UniXNU Updater");
+        });
+        return;
+    }
+    NSString *xcodePath = [self localBuildCustomXcodePath];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.launchPath = @"/usr/bin/python3";
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:script];
+        if (xcodePath.length > 0) {
+            [args addObject:@"--xcode-path"];
+            [args addObject:xcodePath];
+        }
+        [args addObject:@"probe"];
+        t.arguments = args;
+        NSPipe *outP = [NSPipe pipe];
+        NSPipe *errP = [NSPipe pipe];
+        t.standardOutput = outP;
+        t.standardError = errP;
+        NSDictionary *parsed = nil;
+        NSString *errMsg = nil;
+        @try {
+            [t launch];
+            NSData *outData = [[outP fileHandleForReading] readDataToEndOfFile];
+            NSData *errData = [[errP fileHandleForReading] readDataToEndOfFile];
+            [t waitUntilExit];
+            if (t.terminationStatus == 0 && outData.length > 0) {
+                id obj = [NSJSONSerialization JSONObjectWithData:outData options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) {
+                    parsed = obj;
+                } else {
+                    errMsg = @"解析本机环境探测结果失败";
+                }
+            } else {
+                NSString *es = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+                es = [es stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                errMsg = es.length ? es : [NSString stringWithFormat:@"本机环境探测失败 (rc=%d)", t.terminationStatus];
+            }
+        } @catch (NSException *ex) {
+            errMsg = ex.reason ?: @"启动本机探测脚本异常";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (parsed) self.localBuildProbeJson = parsed;
+            if (done) done(parsed, errMsg);
+        });
+    });
+}
+
+- (void)restorePreviousChannel {
+    NSInteger prev = (self.lastChannelIndex >= 0 && self.lastChannelIndex <= 2) ? self.lastChannelIndex : 1;
+    if (!self.localChannelUnlocked && prev == 0) prev = 1;
+    [self.channelPopup selectItemAtIndex:prev];
+    [[NSUserDefaults standardUserDefaults] setInteger:prev forKey:@"otaChannelIndex"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self updateChannelUI];
+}
+
+- (void)chooseCustomXcodeAppWithCompletion:(void (^)(BOOL picked))done {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"选择已安装的 Xcode.app（支持官网 .xip / 自定义目录 / 外置盘）";
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.treatsFilePackagesAsDirectories = NO;
+    panel.directoryURL = [NSURL fileURLWithPath:@"/Applications"];
+    if ([panel runModal] == NSModalResponseOK && panel.URL.path.length > 0) {
+        [[NSUserDefaults standardUserDefaults] setObject:panel.URL.path forKey:@"localBuildXcodePath"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+        if (done) done(YES);
+    } else {
+        if (done) done(NO);
+    }
+}
+
+- (void)closeLocalBuildSetupSheet {
+    if (self.localBuildSetupSheet) {
+        [self.window endSheet:self.localBuildSetupSheet];
+        self.localBuildSetupSheet = nil;
+    }
+}
+
+- (IBAction)localBuildSetupCancel:(id)sender {
+    [self closeLocalBuildSetupSheet];
+    [self restorePreviousChannel];
+}
+
+- (IBAction)localBuildSetupConfirmDownload:(id)sender {
+    [self closeLocalBuildSetupSheet];
+    self.lastChannelIndex = 3;
+    [[NSUserDefaults standardUserDefaults] setInteger:3 forKey:@"otaChannelIndex"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self updateChannelUI];
+    [self startLocalBuildAction:@"prepare" cleanBuild:NO];
+}
+
+- (IBAction)localBuildSetupPickXcode:(id)sender {
+    [self closeLocalBuildSetupSheet];
+    [self chooseCustomXcodeAppWithCompletion:^(BOOL picked) {
+        if (picked) {
+            [self handleSwitchToLocalBuildChannel];
+        } else {
+            [self restorePreviousChannel];
+        }
+    }];
+}
+
+- (IBAction)localBuildSetupOpenXcodeDownload:(id)sender {
+    [self closeLocalBuildSetupSheet];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://developer.apple.com/download/all/"]];
+    [self restorePreviousChannel];
+}
+
+- (IBAction)localBuildSetupOpenHomebrew:(id)sender {
+    [self closeLocalBuildSetupSheet];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://brew.sh"]];
+    [self restorePreviousChannel];
+}
+
+- (void)presentLocalBuildSetupSheetWithInfo:(NSDictionary *)info {
+    [self closeLocalBuildSetupSheet];
+
+    NSDictionary *xc = [info[@"xcode"] isKindOfClass:[NSDictionary class]] ? info[@"xcode"] : @{};
+    BOOL xcFound = [xc[@"found"] boolValue];
+    BOOL brewFound = [info[@"brew_found"] boolValue];
+    NSInteger totalMb = [info[@"total_download_mb"] integerValue];
+    double freeGb = [info[@"disk_free_gb"] doubleValue];
+    NSArray *items = [info[@"items"] isKindOfClass:[NSArray class]] ? info[@"items"] : @[];
+
+    const CGFloat sw = 472.0;
+    const CGFloat spad = 20.0;
+    const CGFloat scw = sw - spad * 2.0;
+    const CGFloat rowH = 34.0;
+    const CGFloat listCardH = 26.0 + MAX((CGFloat)items.count, 1.0) * rowH + 6.0;
+    const CGFloat envCardH = 74.0;
+    const CGFloat summaryH = 34.0;
+    const CGFloat sh = 112.0 + envCardH + 12.0 + listCardH + 10.0 + summaryH + 56.0;
+
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, sw, sh)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    sheet.titlebarAppearsTransparent = YES;
+    sheet.titleVisibility = NSWindowTitleHidden;
+    self.localBuildSetupSheet = sheet;
+
+    NSVisualEffectView *vfx = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, sw, sh)];
+    vfx.material = NSVisualEffectMaterialSheet;
+    vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vfx.state = NSVisualEffectStateActive;
+    sheet.contentView = vfx;
+
+    BOOL blocked = (!xcFound || !brewFound);
+    NSColor *accent = blocked ? [NSColor systemOrangeColor] : [NSColor controlAccentColor];
+
+    // 1. Hero Header
+    NSBox *iconBadge = [[NSBox alloc] initWithFrame:NSMakeRect(spad, sh - 68.0, 44.0, 44.0)];
+    iconBadge.boxType = NSBoxCustom;
+    iconBadge.cornerRadius = 11.0;
+    iconBadge.borderWidth = 0.5;
+    iconBadge.borderColor = [accent colorWithAlphaComponent:0.28];
+    iconBadge.fillColor = [accent colorWithAlphaComponent:0.13];
+    iconBadge.contentViewMargins = NSZeroSize;
+    [vfx addSubview:iconBadge];
+
+    NSImageView *heroIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 28, 28)];
+    if (@available(macOS 11.0, *)) {
+        NSString *sym = blocked ? @"exclamationmark.triangle.fill" : @"hammer.fill";
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"本机编译"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:20 weight:NSFontWeightMedium];
+        heroIcon.image = [img imageWithSymbolConfiguration:cfg];
+        heroIcon.contentTintColor = accent;
+    }
+    [iconBadge.contentView addSubview:heroIcon];
+
+    NSString *titleStr = !xcFound
+        ? @"需要完整 Xcode 才能本机编译"
+        : (!brewFound ? @"需要 Homebrew 才能安装构建工具" : @"准备本机编译环境");
+    NSTextField *heroTitle = [NSTextField labelWithString:titleStr];
+    heroTitle.frame = NSMakeRect(spad + 56.0, sh - 46.0, scw - 56.0, 22.0);
+    heroTitle.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightBold];
+    [vfx addSubview:heroTitle];
+
+    NSString *subStr = !xcFound
+        ? @"不限 App Store 安装，支持官网 .xip 或手动指定任意目录的 Xcode.app"
+        : (!brewFound ? @"Homebrew 用于自动安装 cmake / ninja / llvm / erofs-utils 等构建依赖"
+                      : @"首次按需拉取工具与固件并永久缓存，后续更新支持三层增量复用");
+    NSTextField *heroSub = [NSTextField labelWithString:subStr];
+    heroSub.frame = NSMakeRect(spad + 56.0, sh - 66.0, scw - 56.0, 16.0);
+    heroSub.font = [NSFont systemFontOfSize:11.5];
+    heroSub.textColor = [NSColor secondaryLabelColor];
+    heroSub.lineBreakMode = NSLineBreakByTruncatingTail;
+    [vfx addSubview:heroSub];
+
+    // 2. Environment Status Card (Xcode + Homebrew)
+    CGFloat envY = sh - 88.0 - envCardH;
+    NSBox *envCard = makeMacOS27Card(NSMakeRect(spad, envY, scw, envCardH));
+    [vfx addSubview:envCard];
+    NSView *ec = envCard.contentView;
+
+    NSString *xcVerRaw = [xc[@"version"] isKindOfClass:[NSString class]] ? xc[@"version"] : @"";
+    NSString *xcVerShort = [[xcVerRaw stringByReplacingOccurrencesOfString:@"Build version " withString:@"("] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([xcVerShort containsString:@"("] && ![xcVerShort hasSuffix:@")"]) {
+        xcVerShort = [xcVerShort stringByAppendingString:@")"];
+    }
+    NSString *xcVal = xcFound ? (xcVerShort.length ? xcVerShort : @"已识别 Xcode") : @"未检测到（需含 iPhoneOS SDK）";
+    NSString *xcPath = [xc[@"app_path"] isKindOfClass:[NSString class]] ? xc[@"app_path"] : @"";
+    NSString *brewVal = brewFound ? (info[@"brew_path"] ?: @"/opt/homebrew/bin/brew") : @"未安装 Homebrew";
+
+    NSArray<NSDictionary *> *envRows = @[
+        @{@"label": @"Xcode 工具链", @"val": xcVal, @"ok": @(xcFound), @"tip": xcPath},
+        @{@"label": @"Homebrew", @"val": brewVal, @"ok": @(brewFound), @"tip": brewVal}
+    ];
+    for (NSUInteger i = 0; i < envRows.count; i++) {
+        NSDictionary *row = envRows[i];
+        BOOL ok = [row[@"ok"] boolValue];
+        CGFloat ry = (i == 0) ? 43.0 : 10.0;
+
+        NSImageView *stIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(12, ry + 1, 16, 16)];
+        if (@available(macOS 11.0, *)) {
+            NSImage *si = [NSImage imageWithSystemSymbolName:(ok ? @"checkmark.circle.fill" : @"xmark.circle.fill")
+                                    accessibilityDescription:nil];
+            stIcon.image = si;
+            stIcon.contentTintColor = ok ? [NSColor systemGreenColor] : [NSColor systemRedColor];
+        }
+        [ec addSubview:stIcon];
+
+        NSTextField *kl = [NSTextField labelWithString:row[@"label"]];
+        kl.frame = NSMakeRect(34, ry, 92, 18);
+        kl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+        [ec addSubview:kl];
+
+        NSTextField *vl = [NSTextField labelWithString:row[@"val"]];
+        vl.frame = NSMakeRect(128, ry, scw - 142, 18);
+        vl.alignment = NSTextAlignmentRight;
+        vl.font = [NSFont systemFontOfSize:12.0];
+        vl.textColor = ok ? [NSColor secondaryLabelColor] : [NSColor systemRedColor];
+        vl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        if ([row[@"tip"] length] > 0) vl.toolTip = row[@"tip"];
+        [ec addSubview:vl];
+
+        if (i == 0) {
+            [ec addSubview:makeSoftSep(NSMakeRect(14, 36.5, scw - 28, 0.5))];
+        }
+    }
+
+    // 3. Download Checklist Card
+    CGFloat listY = envY - 12.0 - listCardH;
+    NSBox *listCard = makeMacOS27Card(NSMakeRect(spad, listY, scw, listCardH));
+    [vfx addSubview:listCard];
+    NSView *lc = listCard.contentView;
+
+    NSTextField *lh = [NSTextField labelWithString:@"本次下载与缓存清单（已缓存项自动跳过）"];
+    lh.frame = NSMakeRect(14, listCardH - 22.0, scw - 28.0, 15.0);
+    lh.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold];
+    lh.textColor = [NSColor secondaryLabelColor];
+    [lc addSubview:lh];
+
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSDictionary *it = items[i];
+        BOOL ready = [it[@"ready"] boolValue];
+        NSInteger mb = [it[@"est_mb"] integerValue];
+        NSString *itTitle = it[@"title"] ?: @"";
+        CGFloat ry = listCardH - 26.0 - (CGFloat)(i + 1) * rowH + 8.0;
+
+        NSImageView *ri = [[NSImageView alloc] initWithFrame:NSMakeRect(12, ry + 1, 16, 16)];
+        if (@available(macOS 11.0, *)) {
+            NSImage *sym = [NSImage imageWithSystemSymbolName:(ready ? @"checkmark.circle.fill" : @"arrow.down.circle.fill")
+                                     accessibilityDescription:nil];
+            ri.image = sym;
+            ri.contentTintColor = ready ? [NSColor systemGreenColor] : [NSColor systemBlueColor];
+        }
+        [lc addSubview:ri];
+
+        NSTextField *tl = [NSTextField labelWithString:itTitle];
+        tl.frame = NSMakeRect(34, ry, scw - 116.0, 18.0);
+        tl.font = [NSFont systemFontOfSize:12.0];
+        tl.textColor = [NSColor labelColor];
+        tl.lineBreakMode = NSLineBreakByTruncatingTail;
+        tl.toolTip = itTitle;
+        [lc addSubview:tl];
+
+        NSString *badgeText = ready
+            ? @"已缓存"
+            : (mb >= 1024 ? [NSString stringWithFormat:@"~%.2f GB", mb / 1024.0]
+                          : [NSString stringWithFormat:@"~%ld MB", (long)mb]);
+        NSTextField *bl = [NSTextField labelWithString:badgeText];
+        bl.frame = NSMakeRect(scw - 78.0, ry, 64.0, 18.0);
+        bl.alignment = NSTextAlignmentRight;
+        bl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        bl.textColor = ready ? [NSColor systemGreenColor] : [NSColor systemBlueColor];
+        [lc addSubview:bl];
+
+        if (i + 1 < items.count) {
+            [lc addSubview:makeSoftSep(NSMakeRect(34, ry - 7.5, scw - 48, 0.5))];
+        }
+    }
+
+    // 4. Disk & Download Summary Pill
+    CGFloat sumY = listY - 10.0 - summaryH;
+    NSBox *sumBox = [[NSBox alloc] initWithFrame:NSMakeRect(spad, sumY, scw, summaryH)];
+    sumBox.boxType = NSBoxCustom;
+    sumBox.cornerRadius = 8.0;
+    sumBox.borderWidth = 0.5;
+    sumBox.borderColor = [[NSColor separatorColor] colorWithAlphaComponent:0.25];
+    sumBox.fillColor = [[NSColor labelColor] colorWithAlphaComponent:0.04];
+    sumBox.contentViewMargins = NSZeroSize;
+    [vfx addSubview:sumBox];
+
+    NSString *sumText = totalMb > 0
+        ? [NSString stringWithFormat:@"预计下载 %.2f GB  ·  工作区约占 12–15 GB  ·  当前可用 %.1f GB", totalMb / 1024.0, freeGb]
+        : [NSString stringWithFormat:@"所需依赖已全部缓存  ·  当前磁盘可用 %.1f GB", freeGb];
+    NSTextField *sumL = [NSTextField labelWithString:sumText];
+    sumL.frame = NSMakeRect(12, 8, scw - 24, 17);
+    sumL.alignment = NSTextAlignmentCenter;
+    sumL.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    sumL.textColor = [NSColor secondaryLabelColor];
+    [sumBox.contentView addSubview:sumL];
+
+    // 5. Bottom Action Bar
+    NSButton *cancelBtn = [NSButton buttonWithTitle:@"取消（切回原通道）" target:self action:@selector(localBuildSetupCancel:)];
+    cancelBtn.bezelStyle = NSBezelStyleRounded;
+    cancelBtn.keyEquivalent = @"\033";
+    cancelBtn.frame = NSMakeRect(spad, 14, 142, 28);
+    [vfx addSubview:cancelBtn];
+
+    if (!xcFound) {
+        NSButton *dlBtn = [NSButton buttonWithTitle:@"官网下载 Xcode" target:self action:@selector(localBuildSetupOpenXcodeDownload:)];
+        dlBtn.bezelStyle = NSBezelStyleRounded;
+        dlBtn.frame = NSMakeRect(sw - spad - 254, 14, 118, 28);
+        [vfx addSubview:dlBtn];
+
+        NSButton *pickBtn = [NSButton buttonWithTitle:@"选择 Xcode.app…" target:self action:@selector(localBuildSetupPickXcode:)];
+        pickBtn.bezelStyle = NSBezelStyleRounded;
+        pickBtn.keyEquivalent = @"\r";
+        pickBtn.frame = NSMakeRect(sw - spad - 128, 14, 128, 28);
+        [vfx addSubview:pickBtn];
+    } else if (!brewFound) {
+        NSButton *hbBtn = [NSButton buttonWithTitle:@"打开 Homebrew 官网" target:self action:@selector(localBuildSetupOpenHomebrew:)];
+        hbBtn.bezelStyle = NSBezelStyleRounded;
+        hbBtn.keyEquivalent = @"\r";
+        hbBtn.frame = NSMakeRect(sw - spad - 146, 14, 146, 28);
+        [vfx addSubview:hbBtn];
+    } else {
+        NSButton *okBtn = [NSButton buttonWithTitle:@"确认下载并初始化" target:self action:@selector(localBuildSetupConfirmDownload:)];
+        okBtn.bezelStyle = NSBezelStyleRounded;
+        okBtn.keyEquivalent = @"\r";
+        okBtn.frame = NSMakeRect(sw - spad - 140, 14, 140, 28);
+        [vfx addSubview:okBtn];
+    }
+
+    [self.window beginSheet:sheet completionHandler:nil];
+}
+
+- (void)handleSwitchToLocalBuildChannel {
+    [self.spinner startAnimation:nil];
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = @"正在检测本机 Xcode、Homebrew 工具与本地源码缓存…";
+    [self probeLocalBuildWithCompletion:^(NSDictionary * _Nullable info, NSString * _Nullable err) {
+        [self.spinner stopAnimation:nil];
+        if (!info) {
+            [self restorePreviousChannel];
+            NSAlert *a = [[NSAlert alloc] init];
+            a.alertStyle = NSAlertStyleWarning;
+            a.messageText = @"无法初始化本机编译通道";
+            a.informativeText = err ?: @"未知错误";
+            [a runModal];
+            return;
+        }
+        NSDictionary *xc = [info[@"xcode"] isKindOfClass:[NSDictionary class]] ? info[@"xcode"] : @{};
+        BOOL xcFound = [xc[@"found"] boolValue];
+        BOOL brewFound = [info[@"brew_found"] boolValue];
+        BOOL needsDl = [info[@"needs_download"] boolValue];
+
+        if (xcFound && brewFound && !needsDl) {
+            self.lastChannelIndex = 3;
+            [[NSUserDefaults standardUserDefaults] setInteger:3 forKey:@"otaChannelIndex"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+            [self updateChannelUI];
+            [self checkLocalBuildStatusInteractive:YES];
+            return;
+        }
+
+        [self presentLocalBuildSetupSheetWithInfo:info];
+    }];
+}
+
+- (void)checkLocalBuildStatusInteractive:(BOOL)interactive {
+    [self.spinner startAnimation:nil];
+    [self probeLocalBuildWithCompletion:^(NSDictionary * _Nullable info, NSString * _Nullable err) {
+        [self.spinner stopAnimation:nil];
+        if (![self isLocalBuildChannelSelected]) return;
+        if (!info) {
+            self.updateTitle.stringValue = @"本机编译环境检测失败";
+            self.updateSize.stringValue = err ?: @"请检查脚本与权限";
+            self.updateButton.title = @"重试";
+            self.updateButton.enabled = NO;
+            return;
+        }
+        NSDictionary *xc = [info[@"xcode"] isKindOfClass:[NSDictionary class]] ? info[@"xcode"] : @{};
+        BOOL xcFound = [xc[@"found"] boolValue];
+        BOOL brewFound = [info[@"brew_found"] boolValue];
+        BOOL needsDl = [info[@"needs_download"] boolValue];
+        NSString *devSha = [info[@"device_sha"] isKindOfClass:[NSString class]] ? info[@"device_sha"] : @"";
+        NSString *coreSha = [info[@"core_sha"] isKindOfClass:[NSString class]] ? info[@"core_sha"] : @"";
+        double usedMb = [info[@"workspace_used_mb"] doubleValue];
+        double freeGb = [info[@"disk_free_gb"] doubleValue];
+        NSDictionary *lastB = [info[@"last_build"] isKindOfClass:[NSDictionary class]] ? info[@"last_build"] : @{};
+        NSString *lastKPath = [lastB[@"kernel_path"] isKindOfClass:[NSString class]] ? lastB[@"kernel_path"] : @"";
+        NSString *lastKSha = [lastB[@"kernel_sha256"] isKindOfClass:[NSString class]] ? lastB[@"kernel_sha256"] : @"";
+        BOOL hasBuiltKernel = (lastKPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:lastKPath]);
+
+        if (hasBuiltKernel && !self.localBuildArtifactPath.length) {
+            self.localBuildArtifactPath = lastKPath;
+            self.localBuildArtifactSha256 = lastKSha;
+            self.localBuildArtifactVer = [NSString stringWithFormat:@"local-%@", lastB[@"device_sha"] ?: @"xcode"];
+        }
+
+        self.progressBar.hidden = YES;
+        if (!xcFound || !brewFound) {
+            self.updateTitle.stringValue = !xcFound ? @"本机编译：缺少完整 Xcode" : @"本机编译：缺少 Homebrew";
+            self.updateSize.stringValue = @"点击右侧「配置…」指定 Xcode.app 或切回云端构建";
+            [self setNotesMarkdown:@"• 本机编译 16K 内核需要完整 Xcode（含 iPhoneOS SDK），不限 App Store 安装。\n• 点击「配置…」可手动选择已下载的 `Xcode.app` 路径，或切回「快更版 · Linux 云构建」（无需 Xcode）。"];
+            self.updateButton.title = @"配置环境";
+            self.updateButton.enabled = NO;
+            self.progressLabel.textColor = [NSColor systemOrangeColor];
+            self.progressLabel.stringValue = @"环境未就绪 · 请点下方「配置…」检查 Xcode 与 Homebrew";
+            return;
+        }
+
+        if (needsDl) {
+            NSInteger dlMb = [info[@"total_download_mb"] integerValue];
+            self.updateTitle.stringValue = @"本机编译环境待初始化";
+            self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · 需下载约 %.2f GB · 可用 %.1f GB",
+                                           xc[@"version"] ?: @"Xcode", dlMb / 1024.0, freeGb];
+            [self setNotesMarkdown:@"• 首次使用本机编译需下载构建工具、源码、IPSW 成员与小米原厂固件。\n• 下载完成后自动永久缓存，后续更新仅增量同步并快速编译。\n• 点击「本机编译」将在初始化完成后自动编译 16K 内核。"];
+            self.updateButton.title = @"开始初始化";
+            self.updateButton.enabled = YES;
+            self.progressLabel.textColor = [NSColor secondaryLabelColor];
+            self.progressLabel.stringValue = @"提示：也可切换通道重新查看完整下载清单";
+            return;
+        }
+
+        if (self.localBuildArtifactPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:self.localBuildArtifactPath]) {
+            self.updateTitle.stringValue = [NSString stringWithFormat:@"本机编译产物已就绪 (%@)", self.localBuildArtifactVer ?: @"local"];
+            self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · 已用 %.1f GB · SHA256 %@…",
+                                           xc[@"version"] ?: @"Xcode", usedMb / 1024.0,
+                                           self.localBuildArtifactSha256.length >= 12 ? [self.localBuildArtifactSha256 substringToIndex:12] : @""];
+            [self setNotesMarkdown:[NSString stringWithFormat:
+                @"• 已在平板本机完成 16K macOS 27.3 内核编译（`%@` / core `%@`）。\n"
+                @"• 点击 **「立即安装」** 将无损保留当前 `trustcache` 与 `gpuaddon`，就地重封 `vendor_boot` 并安全写入非活动备用槽。\n"
+                @"• 如需重新增量编译最新版本，请点下方 **「配置…」** → 增量重新编译。",
+                devSha.length ? devSha : @"main", coreSha.length ? coreSha : @"macos"]];
+            self.updateButton.title = @"立即安装";
+            self.updateButton.enabled = YES;
+            self.progressLabel.textColor = [NSColor systemGreenColor];
+            self.progressLabel.stringValue = @"✓ 本机编译产物已校验就绪（受 A/B 演练模式开关保护）";
+        } else {
+            self.updateTitle.stringValue = @"本机增量编译已就绪";
+            self.updateSize.stringValue = [NSString stringWithFormat:@"%@ · 缓存 %.1f GB · 本地 %@",
+                                           xc[@"version"] ?: @"Xcode", usedMb / 1024.0,
+                                           devSha.length ? devSha : @"main"];
+            [self setNotesMarkdown:[NSString stringWithFormat:
+                @"• 本地分支与云端完全一致：`TongHuaQWQ/UniXNU-uke-macOS@main` + `TongHuaQWQ/UniXNU@macos`。\n"
+                @"• 大体积依赖（Apple 参考 / IPSW / 小米固件）均已本地缓存，本次点击 **「本机编译」** 将仅增量同步代码并编译 16K 内核。\n"
+                @"• 当前本地源码：`%@` · 核心：`%@`（正在对比远端最新提交…）。",
+                devSha.length ? devSha : @"-", coreSha.length ? coreSha : @"-"]];
+            self.updateButton.title = @"本机编译";
+            self.updateButton.enabled = YES;
+            self.progressLabel.textColor = [NSColor secondaryLabelColor];
+            self.progressLabel.stringValue = @"就绪 · 点击「本机编译」开始增量构建 16K 内核";
+        }
+
+        // Non-blocking remote commit comparison (public GitHub API, no PAT required)
+        if (devSha.length > 0) {
+            NSString *shaUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/commits/main", [self ghUpstreamRepo]];
+            NSMutableURLRequest *req = [self githubRequest:shaUrl method:@"GET" pat:@""];
+            [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *rerr) {
+                if (rerr || !data) return;
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSString *rsha = [j[@"sha"] isKindOfClass:[NSString class]] ? j[@"sha"] : @"";
+                if (rsha.length < 7) return;
+                NSString *r7 = [rsha substringToIndex:7];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (![self isLocalBuildChannelSelected] || self.localBuildRunning) return;
+                    if (![rsha hasPrefix:devSha]) {
+                        self.progressLabel.textColor = [NSColor systemBlueColor];
+                        self.progressLabel.stringValue = [NSString stringWithFormat:@"发现上游新提交 (%@ → %@)，点击「本机编译」即可增量更新", devSha, r7];
+                    } else if (interactive && !self.localBuildArtifactPath.length) {
+                        self.progressLabel.textColor = [NSColor secondaryLabelColor];
+                        self.progressLabel.stringValue = [NSString stringWithFormat:@"本地源码已与上游最新提交 (%@) 同步，可直接本机编译", r7];
+                    }
+                });
+            }] resume];
+        }
+    }];
+}
+
+- (void)handleLocalBuildStdoutLine:(NSString *)line {
+    if ([line hasPrefix:@"@@LOG "]) {
+        self.localBuildLogPath = [[line substringFromIndex:6] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [self updateChannelUI];
+        return;
+    }
+    if ([line hasPrefix:@"@@STAGE "]) {
+        NSString *rest = [line substringFromIndex:8];
+        self.updateTitle.stringValue = [NSString stringWithFormat:@"本机编译 · %@", rest];
+        [self updateMenuBarSymbol:@"hammer" text:@" 本机" detail:[NSString stringWithFormat:@"本机编译: %@", rest]];
+        return;
+    }
+    if ([line hasPrefix:@"@@PCT "]) {
+        double pct = [[line substringFromIndex:6] doubleValue];
+        if (pct < 0) {
+            self.progressBar.indeterminate = YES;
+            [self.progressBar startAnimation:nil];
+        } else {
+            [self.progressBar stopAnimation:nil];
+            self.progressBar.indeterminate = NO;
+            self.progressBar.doubleValue = MIN(100.0, MAX(0.0, pct));
+            [self updateMenuBarSymbol:@"hammer"
+                                 text:[NSString stringWithFormat:@" %.0f%%", pct]
+                               detail:[NSString stringWithFormat:@"本机编译 %.0f%%: %@", pct, self.progressLabel.stringValue]];
+        }
+        return;
+    }
+    if ([line hasPrefix:@"@@DETAIL "]) {
+        NSString *det = [line substringFromIndex:9];
+        self.progressLabel.textColor = [NSColor systemOrangeColor];
+        self.progressLabel.stringValue = det;
+        return;
+    }
+    if ([line hasPrefix:@"@@ARTIFACT "]) {
+        NSArray<NSString *> *parts = [[line substringFromIndex:11] componentsSeparatedByString:@" "];
+        if (parts.count >= 2) {
+            self.localBuildArtifactPath = parts[0];
+            self.localBuildArtifactSha256 = parts[1];
+            self.localBuildArtifactVer = (parts.count >= 3 && parts[2].length)
+                ? [NSString stringWithFormat:@"local-%@", parts[2]]
+                : @"local-xcode";
+        }
+        return;
+    }
+    if ([line hasPrefix:@"@@ERROR "]) {
+        NSString *emsg = [line substringFromIndex:8];
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"本机编译出错：%@", emsg];
+        return;
+    }
+}
+
+- (void)startLocalBuildAction:(NSString *)action cleanBuild:(BOOL)cleanBuild {
+    if (self.localBuildRunning || self.busy) return;
+    NSString *script = [self localBuildEngineScriptPath];
+    if (!script.length) {
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = @"未找到 local-build-engine.py";
+        return;
+    }
+
+    self.localBuildRunning = YES;
+    self.localBuildCancelled = NO;
+    self.localBuildArtifactPath = nil;
+    self.localBuildArtifactSha256 = nil;
+    self.localBuildArtifactVer = nil;
+    self.localBuildLineBuf = [NSMutableString string];
+    self.checkButton.enabled = NO;
+    self.updateButton.title = @"取消编译";
+    self.updateButton.enabled = YES;
+    self.progressBar.hidden = NO;
+    self.progressBar.indeterminate = YES;
+    [self.progressBar startAnimation:nil];
+    self.progressLabel.textColor = [NSColor systemOrangeColor];
+    self.progressLabel.stringValue = [action isEqualToString:@"prepare"]
+        ? @"正在下载并初始化本机编译环境（可随时取消）…"
+        : @"正在启动本机 Xcode 增量编译（可随时取消）…";
+    [self updateChannelUI];
+
+    // Prevent sleep while downloading / compiling
+    [self releaseLocalBuildSleepAssertion];
+    IOPMAssertionID aid = 0;
+    if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                    kIOPMAssertionLevelOn,
+                                    CFSTR("UniXNU Updater Local Kernel Build"),
+                                    &aid) == kIOReturnSuccess) {
+        self.localBuildSleepAssertion = aid;
+    }
+
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/python3";
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:script];
+    NSString *xcodePath = [self localBuildCustomXcodePath];
+    if (xcodePath.length > 0) {
+        [args addObject:@"--xcode-path"];
+        [args addObject:xcodePath];
+    }
+    [args addObject:action];
+    if ([action isEqualToString:@"build"]) {
+        NSInteger jobs = [self localBuildJobsPref];
+        if (jobs > 0) {
+            [args addObject:@"--jobs"];
+            [args addObject:[NSString stringWithFormat:@"%ld", (long)jobs]];
+        }
+        if (cleanBuild) {
+            [args addObject:@"--clean-build"];
+        }
+    }
+    task.arguments = args;
+
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+    self.localBuildTask = task;
+    self.localBuildPipe = pipe;
+
+    __weak typeof(self) weakSelf = self;
+    pipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
+        NSData *d = [fh availableData];
+        if (d.length == 0) return;
+        NSString *chunk = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        if (!chunk.length) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s) return;
+            [s.localBuildLineBuf appendString:chunk];
+            NSRange nl;
+            while ((nl = [s.localBuildLineBuf rangeOfString:@"\n"]).location != NSNotFound) {
+                NSString *line = [s.localBuildLineBuf substringToIndex:nl.location];
+                [s.localBuildLineBuf deleteCharactersInRange:NSMakeRange(0, nl.location + 1)];
+                line = [line stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+                if (line.length > 0) {
+                    [s handleLocalBuildStdoutLine:line];
+                }
+            }
+        });
+    };
+
+    BOOL isPrepare = [action isEqualToString:@"prepare"];
+    task.terminationHandler = ^(NSTask *t) {
+        int rc = t.terminationStatus;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s) return;
+            s.localBuildPipe.fileHandleForReading.readabilityHandler = nil;
+            s.localBuildPipe = nil;
+            s.localBuildTask = nil;
+            s.localBuildRunning = NO;
+            [s releaseLocalBuildSleepAssertion];
+            [s.progressBar stopAnimation:nil];
+            s.progressBar.indeterminate = NO;
+            s.checkButton.enabled = YES;
+            [s updateChannelUI];
+
+            if (s.localBuildCancelled) {
+                s.progressBar.hidden = YES;
+                s.progressLabel.textColor = [NSColor secondaryLabelColor];
+                s.progressLabel.stringValue = @"已取消本机编译（已下载的缓存已保留，下次自动复用）";
+                [s updateMenuBarBadge:@"" detail:@"状态：已取消本机编译"];
+                [s checkLocalBuildStatusInteractive:NO];
+                return;
+            }
+
+            if (rc == 0) {
+                s.progressBar.doubleValue = 100.0;
+                if (isPrepare) {
+                    [s updateMenuBarBadge:@"" detail:@"状态：本机编译环境初始化完成"];
+                    [s postNotification:@"UniXNU 本机编译环境就绪" body:@"已完成工具、源码与固件缓存，现在可以开始增量编译 16K 内核。"];
+                    [s checkLocalBuildStatusInteractive:YES];
+                } else if (s.localBuildArtifactPath.length > 0) {
+                    NSString *hdrErr = nil;
+                    if (!verifyArm64MachOHeader(s.localBuildArtifactPath, &hdrErr)) {
+                        s.localBuildArtifactPath = nil;
+                        s.progressLabel.textColor = [NSColor systemRedColor];
+                        s.progressLabel.stringValue = [NSString stringWithFormat:@"产物 Mach-O 校验失败：%@", hdrErr ?: @"格式异常"];
+                        s.updateButton.title = @"重新编译";
+                        s.updateButton.enabled = YES;
+                        return;
+                    }
+                    [s updateMenuBarSymbol:@"checkmark.circle" text:@" 就绪" detail:@"本机编译 16K 内核已完成，可立即安装"];
+                    [s postNotification:@"UniXNU 本机编译完成" body:@"16K macOS 27.3 内核已编译校验通过，打开更新器即可无损重封并写入备用槽。"];
+                    [s checkLocalBuildStatusInteractive:NO];
+                } else {
+                    [s checkLocalBuildStatusInteractive:YES];
+                }
+            } else {
+                s.progressBar.hidden = YES;
+                s.updateButton.title = @"重试编译";
+                s.updateButton.enabled = YES;
+                if (s.progressLabel.textColor != [NSColor systemRedColor]) {
+                    s.progressLabel.textColor = [NSColor systemRedColor];
+                    s.progressLabel.stringValue = [NSString stringWithFormat:@"本机编译失败 (exit=%d)，点击「查看日志」排查详情", rc];
+                }
+                [s updateMenuBarSymbol:@"exclamationmark.triangle" text:@"" detail:@"状态：本机编译失败"];
+            }
+        });
+    };
+
+    @try {
+        [task launch];
+    } @catch (NSException *ex) {
+        self.localBuildRunning = NO;
+        [self releaseLocalBuildSleepAssertion];
+        self.checkButton.enabled = YES;
+        self.updateButton.title = @"重试";
+        self.updateButton.enabled = YES;
+        self.progressBar.hidden = YES;
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"启动本机编译失败：%@", ex.reason ?: @"未知异常"];
+    }
+}
+
+- (void)cancelLocalBuild {
+    if (!self.localBuildRunning || !self.localBuildTask) return;
+    self.localBuildCancelled = YES;
+    self.updateButton.enabled = NO;
+    self.updateButton.title = @"正在取消…";
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = @"正在中止本机编译子进程…";
+    pid_t pid = self.localBuildTask.processIdentifier;
+    [self.localBuildTask terminate];
+    if (pid > 1) {
+        kill(-pid, SIGTERM);
+    }
+}
+
+- (void)installLocalBuiltKernel {
+    if (self.busy || self.localBuildRunning) return;
+    NSString *kpath = self.localBuildArtifactPath;
+    NSString *ksha = self.localBuildArtifactSha256 ?: @"";
+    if (!kpath.length || ![[NSFileManager defaultManager] fileExistsAtPath:kpath]) {
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = @"本机编译产物不存在，请重新编译";
+        return;
+    }
+    NSString *hdrErr = nil;
+    if (!verifyArm64MachOHeader(kpath, &hdrErr)) {
+        self.progressLabel.textColor = [NSColor systemRedColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"安全拦截：kernel.macho 结构异常 (%@)", hdrErr ?: @"invalid"];
+        return;
+    }
+
+    if (self.dryRunSwitch.state == NSControlStateValueOn || !kernelSupportsOtaFlash() || !kernelSupportsOtaDumpActive()) {
+        self.progressBar.hidden = NO;
+        self.progressBar.doubleValue = 100.0;
+        self.progressLabel.textColor = [NSColor systemGreenColor];
+        self.progressLabel.stringValue = [NSString stringWithFormat:@"✓ 本机编译 kernel.macho 校验通过（演练模式，关闭演练开关可写入备用槽）"];
+        [self updateMenuBarBadge:@"" detail:@"状态：本机产物已校验（演练模式）"];
+        return;
+    }
+
+    BOOL ok = NO, tgtUnboot = NO;
+    NSString *act = @"a", *tgt = @"b";
+    otaSlotSummary(&ok, &act, &tgt, &tgtUnboot);
+    if (!act.length) act = @"a";
+    if (!tgt.length) tgt = @"b";
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = [NSString stringWithFormat:@"即将安装本机编译内核到备用槽位 %@", [tgt uppercaseString]];
+    alert.informativeText = [NSString stringWithFormat:
+        @"• 将从当前活动槽位 %@ 读取 vendor_boot，无损保留现役 TrustCache 与 GPU 驱动，就地替换为本机编译的 16K 内核并写入备用槽 %@。\n\n"
+        @"• 若新内核无法启动，连续重启 4 次将自动回滚至原健康槽位 %@。",
+        [act uppercaseString], [tgt uppercaseString], [act uppercaseString]];
+    [alert addButtonWithTitle:@"继续安装"];
+    [alert addButtonWithTitle:@"取消"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+    [self releaseAuthRef];
+    self.updateButton.enabled = NO;
+    self.progressLabel.textColor = [NSColor secondaryLabelColor];
+    self.progressLabel.stringValue = @"等待管理员密码授权…";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AuthorizationRef authRef = NULL;
+        OSStatus st = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &authRef);
+        if (st == errAuthorizationSuccess && authRef) {
+            AuthorizationItem right = { kAuthorizationRightExecute, 0, NULL, 0 };
+            AuthorizationRights rights = { 1, &right };
+            const char *prompt = "UniXNU 更新器需要管理员密码以封装并写入本机编译的 16K 内核。";
+            AuthorizationItem envItem = { kAuthorizationEnvironmentPrompt, strlen(prompt), (void *)prompt, 0 };
+            AuthorizationEnvironment env = { 1, &envItem };
+            AuthorizationFlags flags = kAuthorizationFlagDefaults |
+                                       kAuthorizationFlagInteractionAllowed |
+                                       kAuthorizationFlagExtendRights |
+                                       kAuthorizationFlagPreAuthorize;
+            st = AuthorizationCopyRights(authRef, &rights, &env, flags, NULL);
+            if (st != errAuthorizationSuccess) {
+                AuthorizationFree(authRef, kAuthorizationFlagDefaults);
+                authRef = NULL;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (st != errAuthorizationSuccess || !authRef) {
+                self.updateButton.enabled = YES;
+                self.progressLabel.textColor = [NSColor secondaryLabelColor];
+                self.progressLabel.stringValue = (st == errAuthorizationCanceled)
+                    ? @"已取消密码授权"
+                    : [NSString stringWithFormat:@"授权未通过 (err=%d)", (int)st];
+                return;
+            }
+            self.authRef = authRef;
+            self.manifest = @{
+                @"version": self.localBuildArtifactVer ?: @"local-xcode",
+                @"sha256": ksha,
+                @"notes": @"本机 Xcode 增量编译 16K macOS 27.3 内核",
+                @"is_kernel_min": @YES,
+                @"partition": @"vendor_boot"
+            };
+            [self repackActiveVendorBootWithKernelPath:kpath gpuBundlePath:nil];
+        });
+    });
+}
+
+- (void)runLocalBuildCleanMode:(NSString *)mode {
+    NSString *script = [self localBuildEngineScriptPath];
+    if (!script.length) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.launchPath = @"/usr/bin/python3";
+        t.arguments = @[script, @"clean", @"--mode", mode ?: @"intermediates"];
+        @try { [t launch]; [t waitUntilExit]; } @catch (NSException *e) {}
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.localBuildArtifactPath = nil;
+            self.localBuildArtifactSha256 = nil;
+            self.localBuildArtifactVer = nil;
+            self.progressLabel.textColor = [NSColor secondaryLabelColor];
+            self.progressLabel.stringValue = [mode isEqualToString:@"all"]
+                ? @"已清空全部本地构建工作区与下载缓存"
+                : @"已清理编译中间产物（保留源码、IPSW 与小米固件缓存）";
+            [self checkLocalBuildStatusInteractive:NO];
+        });
+    });
+}
+
+- (IBAction)openLocalBuildConfig:(id)sender {
+    NSDictionary *info = self.localBuildProbeJson ?: @{};
+    NSDictionary *xc = [info[@"xcode"] isKindOfClass:[NSDictionary class]] ? info[@"xcode"] : @{};
+    NSString *xcDesc = [xc[@"found"] boolValue]
+        ? [NSString stringWithFormat:@"%@ (%@)", xc[@"version"] ?: @"Xcode", xc[@"app_path"] ?: @""]
+        : @"未检测到完整 Xcode";
+    double usedMb = [info[@"workspace_used_mb"] doubleValue];
+    NSInteger recJobs = [info[@"recommended_jobs"] integerValue] ?: 4;
+    NSInteger curJobs = [self localBuildJobsPref];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"本机编译（Xcode）配置与缓存管理";
+    alert.informativeText = [NSString stringWithFormat:
+        @"• 当前识别 Xcode：%@\n"
+        @"• 本地工作区占用：%.1f MB（源码 + IPSW + 固件 + 编译缓存）\n"
+        @"• 并发线程设置：%@",
+        xcDesc, usedMb,
+        curJobs > 0 ? [NSString stringWithFormat:@"-j%ld（自定义）", (long)curJobs]
+                    : [NSString stringWithFormat:@"自动推荐 (-j%ld，防 8G 内存 OOM)", (long)recJobs]];
+
+    NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 62)];
+    NSTextField *jL = [NSTextField labelWithString:@"编译并发线程："];
+    jL.frame = NSMakeRect(0, 36, 100, 18);
+    jL.font = [NSFont systemFontOfSize:12.0];
+    [acc addSubview:jL];
+
+    NSPopUpButton *jPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(104, 32, 270, 24) pullsDown:NO];
+    [jPop addItemsWithTitles:@[
+        [NSString stringWithFormat:@"自动推荐 (-j%ld，防内存溢出)", (long)recJobs],
+        @"保守模式 (-j2，后台更流畅)",
+        @"均衡模式 (-j4，8 GB 机型推荐)",
+        @"高性能模式 (-j6，12 GB 机型推荐)"
+    ]];
+    if (curJobs == 2) [jPop selectItemAtIndex:1];
+    else if (curJobs == 4) [jPop selectItemAtIndex:2];
+    else if (curJobs == 6) [jPop selectItemAtIndex:3];
+    else [jPop selectItemAtIndex:0];
+    [acc addSubview:jPop];
+
+    NSTextField *hint = [NSTextField labelWithString:@"提示：不限 App Store 安装 Xcode，点下方按钮可手动指定任意目录的 Xcode.app"];
+    hint.frame = NSMakeRect(0, 6, 376, 20);
+    hint.font = [NSFont systemFontOfSize:10.5];
+    hint.textColor = [NSColor secondaryLabelColor];
+    [acc addSubview:hint];
+    alert.accessoryView = acc;
+
+    [alert addButtonWithTitle:@"保存设置"];
+    [alert addButtonWithTitle:@"选择 Xcode.app…"];
+    [alert addButtonWithTitle:@"增量重新编译"];
+    [alert addButtonWithTitle:@"仅清编译产物"];
+    [alert addButtonWithTitle:@"清空全部缓存"];
+    [alert addButtonWithTitle:@"取消"];
+
+    NSModalResponse resp = [alert runModal];
+    if (resp == NSAlertFirstButtonReturn + 5) return;
+
+    NSInteger selJobs = 0;
+    if (jPop.indexOfSelectedItem == 1) selJobs = 2;
+    else if (jPop.indexOfSelectedItem == 2) selJobs = 4;
+    else if (jPop.indexOfSelectedItem == 3) selJobs = 6;
+    [[NSUserDefaults standardUserDefaults] setInteger:selJobs forKey:@"localBuildJobs"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+
+    if (resp == NSAlertFirstButtonReturn) {
+        [self checkLocalBuildStatusInteractive:NO];
+    } else if (resp == NSAlertFirstButtonReturn + 1) {
+        [self chooseCustomXcodeAppWithCompletion:^(BOOL picked) {
+            if (picked) [self checkLocalBuildStatusInteractive:YES];
+        }];
+    } else if (resp == NSAlertFirstButtonReturn + 2) {
+        [self startLocalBuildAction:@"build" cleanBuild:NO];
+    } else if (resp == NSAlertFirstButtonReturn + 3) {
+        [self runLocalBuildCleanMode:@"intermediates"];
+    } else if (resp == NSAlertFirstButtonReturn + 4) {
+        NSAlert *confirm = [[NSAlert alloc] init];
+        confirm.alertStyle = NSAlertStyleWarning;
+        confirm.messageText = @"确定清空全部本地构建缓存？";
+        confirm.informativeText = @"将删除已下载的源码、Apple 参考、IPSW 成员与小米固件，下次本机编译需重新下载。";
+        [confirm addButtonWithTitle:@"清空全部"];
+        [confirm addButtonWithTitle:@"取消"];
+        if ([confirm runModal] == NSAlertFirstButtonReturn) {
+            [self runLocalBuildCleanMode:@"all"];
+        }
     }
 }
 

@@ -27,6 +27,11 @@ clang \
 
 if [ -f "$ROOT/assets/AppIcon.icns" ]; then
   cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+  chmod 0644 "$APP/Contents/Resources/AppIcon.icns"
+fi
+if [ -f "$ROOT/scripts/local-build-engine.py" ]; then
+  cp "$ROOT/scripts/local-build-engine.py" "$APP/Contents/Resources/local-build-engine.py"
+  chmod 0755 "$APP/Contents/Resources/local-build-engine.py"
 fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST

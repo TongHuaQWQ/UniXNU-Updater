@@ -1,0 +1,94 @@
+name: Publish Release from Existing Artifact
+
+# Backfill / re-publish a GitHub Release from an already-built Actions artifact,
+# without needing a macOS runner. Triggered either manually (workflow_dispatch)
+# or by pushing a request file under .github/release-requests/.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.4.3"
+        required: true
+      run_id:
+        description: "Actions run ID that contains the UniXNU-Updater-macos-arm64 artifact"
+        required: true
+  push:
+    branches: [main]
+    paths:
+      - ".github/release-requests/*.json"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve publish request
+        id: req
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          RUN="${{ github.event.inputs.run_id }}"
+          NOTES=""
+          if [ -z "$TAG" ]; then
+            FILE="$(ls -t .github/release-requests/*.json | head -n 1)"
+            TAG="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["tag"])' "$FILE")"
+            RUN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["run_id"])' "$FILE")"
+            NOTES="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("notes",""))' "$FILE")"
+          fi
+          case "$TAG" in v*) ;; *) echo "tag must start with v"; exit 1;; esac
+          case "$RUN" in ''|*[!0-9]*) echo "run_id must be numeric"; exit 1;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN" >> "$GITHUB_OUTPUT"
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > release-notes.md
+          fi
+          echo "has_notes=$([ -s release-notes.md ] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: UniXNU-Updater-macos-arm64
+          run-id: ${{ steps.req.outputs.run_id }}
+          path: dist
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify checksum and Ed25519 signature
+        run: |
+          cd dist
+          shasum -a 256 -c UniXNU-Updater-macos-arm64.zip.sha256
+          python3 -m pip install --quiet cryptography
+          python3 "$GITHUB_WORKSPACE/scripts/sign-ota.py" verify-file \
+            --pub "uxed1:OFOJ+ojENDiloQq3O85USdsTTs6trosqfiEyZw2JllE=" \
+            --in UniXNU-Updater-macos-arm64.zip \
+            --sig UniXNU-Updater-macos-arm64.zip.sig
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.req.outputs.tag }}
+          RUN_ID: ${{ steps.req.outputs.run_id }}
+        run: |
+          ASSETS=(
+            dist/UniXNU-Updater-macos-arm64.zip
+            dist/UniXNU-Updater-macos-arm64.zip.sha256
+            dist/UniXNU-Updater-macos-arm64.zip.sig
+          )
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+          else
+            if [ -s release-notes.md ]; then
+              gh release create "$TAG" "${ASSETS[@]}" --repo "$REPO" \
+                --title "UniXNU Updater ${TAG}" \
+                --notes-file release-notes.md
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --repo "$REPO" \
+                --title "UniXNU Updater ${TAG}" \
+                --notes "构建自 Actions run ${RUN_ID}（补发）。"
+            fi
+          fi

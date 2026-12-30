@@ -1,0 +1,5 @@
+{
+  "tag": "v0.4.3",
+  "run_id": "52752174264",
+  "notes": "## UniXNU Updater v0.4.3\n\n- 新增「本机编译 · Xcode 增量构建」通道，可在真机直接增量编译内核并热替换。\n- 缺失用户态组件支持一键「云端构建」（workflow_dispatch）自动编译。\n- 其余修复见提交 `607fa7b`。\n\n> 本 Release 从此前 tag 运行的构建产物（zip / sha256 / Ed25519 签名）补发。"
+}

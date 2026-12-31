@@ -5737,10 +5737,12 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
             }
             BOOL hasArt = (authArt != nil);
             NSString *artIdStr = hasArt ? [NSString stringWithFormat:@"%@", authArt[@"id"] ?: @""] : @"";
-            BOOL localMatchesArt = hasArt && allPresent && installedArtId.length > 0 && [installedArtId isEqualToString:artIdStr];
+            BOOL sameArtAlreadyInstalled = hasArt && installedArtId.length > 0 && [installedArtId isEqualToString:artIdStr];
+            BOOL localMatchesArt = sameArtAlreadyInstalled && allPresent;
+            BOOL staleThreePieceArt = sameArtAlreadyInstalled && !allPresent;
             BOOL upstreamNewer = iso8601Newer(upstreamSuccess[@"created_at"], latestSuccess[@"created_at"]);
 
-            if (hasArt && !localMatchesArt) {
+            if (hasArt && !localMatchesArt && !staleThreePieceArt) {
                 NSString *headSha = latestSuccess[@"head_sha"] ?: @"";
                 NSString *sha7 = headSha.length > 0 ? [headSha substringToIndex:MIN((NSUInteger)7, headSha.length)] : @"";
                 NSMutableString *notes = [NSMutableString stringWithString:
@@ -5770,6 +5772,9 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
                 if (failed) {
                     reason = [NSString stringWithFormat:@"你个人 Fork 的上次构建失败（%@），因此没有收到 AppleAuthStore 更新。", runInfo];
                     ver = @"上次构建失败";
+                } else if (staleThreePieceArt) {
+                    reason = [NSString stringWithFormat:@"当前最新构建产物（Artifact %@）已安装，但属于旧 3 件套（缺少 unixnu-nacd，当前：%@），需要重新触发云端构建编译新版 4 件套。", artIdStr, authMissingDetail];
+                    ver = @"需重编 4 件套";
                 } else if (!allPresent) {
                     reason = [NSString stringWithFormat:@"本地 AppleAuthStore 文件不完整（%@）。", authMissingDetail];
                     ver = @"本地缺少组件";

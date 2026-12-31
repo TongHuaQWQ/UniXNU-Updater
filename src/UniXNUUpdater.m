@@ -20,6 +20,8 @@
 static NSString *const kDefaultManifestPath = @"/Users/Shared/unixnu-ota/manifest.json";
 static NSString *const kDefaultUpstreamRepo = @"TongHuaQWQ/UniXNU-uke-macOS";
 static NSString *const kUpdaterSelfRepo      = @"TongHuaQWQ/UniXNU-Updater";
+static NSString *const kDoctorCompanionRepo  = @"TongHuaQWQ/UniXNU-Doctor";
+static NSString *const kDoctorInstallPath    = @"/Applications/UniXNU Doctor.app";
 static NSString *const kOfficialEd25519PubKey = @"uxed1:OFOJ+ojENDiloQq3O85USdsTTs6trosqfiEyZw2JllE=";
 static NSString *const kDefaultWorkflowFile  = @"build-kernel-linux.yml";
 static NSString *const kTrustRegistryPath   = @"/Library/Application Support/UniXNUUpdater/trust-registry.json";
@@ -33,6 +35,15 @@ static BOOL isValidCDHash40(NSString *s);
 static NSString *appBundleVersionString(void) {
     NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     return (v.length > 0) ? v : @"0.3.5";
+}
+
+static NSString *installedAppBundleVersionString(NSString *appPath) {
+    if (appPath.length == 0) return @"";
+    NSString *plistPath = [appPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (![info isKindOfClass:[NSDictionary class]]) return @"";
+    NSString *v = info[@"CFBundleShortVersionString"];
+    return ([v isKindOfClass:[NSString class]] && v.length > 0) ? v : @"";
 }
 
 static BOOL isSemVerString(NSString *s) {
@@ -1227,6 +1238,8 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSButton      *userlandSheetInstallButton;
 @property (strong) NSDictionary  *updaterSelfUpdateItem;
 @property (strong) NSString      *selfUpdateProbeStatus;
+@property (strong) NSDictionary  *doctorUpdateItem;
+@property (strong) NSString      *doctorProbeStatus;
 @property (strong) NSDictionary  *upstreamCatalogJson;
 @property (strong) NSDictionary  *officialChangelogJson;
 @property (assign) BOOL           continueKernelUpdateAfterUserland;
@@ -1493,6 +1506,7 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         [rep appendFormat:@"# UniXNU Updater 脱敏诊断报告 (%@)\n", ts];
         [rep appendFormat:@"app_version: %@\n", appBundleVersionString()];
         [rep appendFormat:@"self_update_probe: %@\n", self.selfUpdateProbeStatus.length ? self.selfUpdateProbeStatus : @"<not-run>"];
+        [rep appendFormat:@"doctor_probe: %@\n", self.doctorProbeStatus.length ? self.doctorProbeStatus : @"<not-run>"];
         NSString *chName = [self isLocalBuildChannelSelected] ? @"local-xcode-build"
                          : ([self isGitHubChannelSelected] ? ([self isFastTrackSelected] ? @"github-fast" : @"github-stable") : @"local-lan");
         [rep appendFormat:@"channel: %@\n", chName];
@@ -2073,6 +2087,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
     if (self.updaterSelfUpdateItem) {
         appendItems(@[self.updaterSelfUpdateItem]);
     }
+    if (self.doctorUpdateItem) {
+        appendItems(@[self.doctorUpdateItem]);
+    }
     appendItems(json[@"userland_updates"]);
     if ([self isGitHubChannelSelected]) {
         if (self.standaloneUserlandItems.count > 0) {
@@ -2141,6 +2158,21 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             NSString *remoteVer = item[@"version"] ?: @"";
             if (remoteVer.length == 0 || compareSemVer(remoteVer, appBundleVersionString()) != NSOrderedDescending) {
                 continue; // Already running same or newer UniXNU Updater
+            }
+        } else if ([kind isEqualToString:@"app_zip"]) {
+            if (path.length == 0) continue;
+            onDisk = [[NSFileManager defaultManager] fileExistsAtPath:path];
+            NSString *remoteVer = item[@"version"] ?: @"";
+            if (onDisk) {
+                NSString *diskVer = installedAppBundleVersionString(path);
+                if (isSemVerString(diskVer) && isSemVerString(remoteVer) &&
+                    compareSemVer(remoteVer, diskVer) != NSOrderedDescending) {
+                    continue; // Installed app bundle is already same or newer version
+                }
+                if (isSemVerString(localVer) && isSemVerString(remoteVer) &&
+                    compareSemVer(localVer, remoteVer) != NSOrderedAscending) {
+                    continue; // Local component-versions.json is >= remote version
+                }
             }
         } else if ([kind isEqualToString:@"uefi_boot_zip"]) {
             onDisk = YES;
@@ -3744,6 +3776,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     errMsg = [NSString stringWithFormat:@"部署 %@ 失败", name];
                     break;
                 }
+                char *chmodAppArgs[] = { "-R", "a+rX", (char *)dstPath.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/chmod", chmodAppArgs);
+                NSString *appCompId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : @"";
+                NSString *appVer = [item[@"version"] isKindOfClass:[NSString class]] ? item[@"version"] : @"";
+                if (appCompId.length > 0 && isSemVerString(appVer)) {
+                    [self recordLocalComponentVersion:appCompId version:appVer auth:auth stageDir:stageDir];
+                }
                 installedCount++;
                 [completedItems addObject:item];
                 continue;
@@ -4044,6 +4083,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
             }
             if (selfUpdated) self.updaterSelfUpdateItem = nil;
+            for (NSDictionary *doneItem in completedItems) {
+                if ([doneItem[@"id"] isEqualToString:@"unixnu-doctor"]) {
+                    self.doctorUpdateItem = nil;
+                    self.doctorProbeStatus = @"installed";
+                }
+            }
             if (errMsg) {
                 self.continueKernelUpdateAfterUserland = NO;
                 self.pendingUserlandUpdates = remaining;
@@ -4966,6 +5011,142 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
             if (selfUpdateDict && shouldNotify) {
                 [self postNotification:@"UniXNU Updater 有新版本"
                                   body:[NSString stringWithFormat:@"发现 UniXNU Updater %@，打开更新器即可一键更新。", selfUpdateDict[@"version"] ?: @""]];
+            }
+        });
+    }] resume];
+}
+
+- (void)fetchDoctorCompanionUpdateNotify:(BOOL)shouldNotify {
+    // 公开 GitHub REST API 探测官方 TongHuaQWQ/UniXNU-Doctor 最新正式 Release，不依赖个人 Fork/PAT。
+    // 优先读取 Release body 内联 <!-- unixnu-ota-verify -->，并严格验证 Ed25519 签名。
+    NSString *listUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", kDoctorCompanionRepo];
+    NSMutableURLRequest *req = [self githubRequest:listUrl method:@"GET" pat:nil];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        if (err || !data || hr.statusCode != 200) {
+            NSString *st = [NSString stringWithFormat:@"api-error (http=%ld, err=%@)",
+                            (long)hr.statusCode, err ? err.localizedDescription : @"none"];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.doctorProbeStatus = st; });
+            return;
+        }
+        BOOL installed = [[NSFileManager defaultManager] fileExistsAtPath:kDoctorInstallPath];
+        NSString *localDiskVer = installed ? installedAppBundleVersionString(kDoctorInstallPath) : @"";
+        NSDictionary *best = nil;
+        id arr = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([arr isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *j in arr) {
+                if (![j isKindOfClass:[NSDictionary class]]) continue;
+                if ([j[@"draft"] boolValue] || [j[@"prerelease"] boolValue]) continue;
+                NSString *tag = [j[@"tag_name"] isKindOfClass:[NSString class]] ? j[@"tag_name"] : @"";
+                if (tag.length == 0) continue;
+                if (installed && isSemVerString(localDiskVer) &&
+                    compareSemVer(tag, localDiskVer) != NSOrderedDescending) {
+                    continue;
+                }
+                if (!best || compareSemVer(tag, best[@"tag_name"]) == NSOrderedDescending) best = j;
+            }
+        }
+        NSDictionary *doctorDict = nil;
+        NSString *probeStatus = installed
+            ? [NSString stringWithFormat:@"up-to-date (current=%@)", localDiskVer.length ? localDiskVer : @"unknown"]
+            : @"no-release-yet";
+        if (best) {
+            NSString *tag = best[@"tag_name"];
+            NSString *rawBody = [best[@"body"] isKindOfClass:[NSString class]] ? best[@"body"] : @"";
+            NSArray *assets = [best[@"assets"] isKindOfClass:[NSArray class]] ? best[@"assets"] : nil;
+            NSString *zipUrl = nil, *shaUrlAsset = nil, *sigUrlAsset = nil;
+            NSNumber *zipSize = @0;
+            for (NSDictionary *a in assets) {
+                NSString *an = [a[@"name"] lowercaseString] ?: @"";
+                if ([an hasSuffix:@".zip"]) {
+                    zipUrl = a[@"browser_download_url"];
+                    zipSize = a[@"size"] ?: @0;
+                } else if ([an hasSuffix:@".sha256"]) {
+                    shaUrlAsset = a[@"browser_download_url"];
+                } else if ([an hasSuffix:@".zip.sig"] || [an hasSuffix:@".sig"]) {
+                    sigUrlAsset = a[@"browser_download_url"];
+                }
+            }
+            if (zipUrl.length > 0) {
+                NSString *inlineSha = nil, *inlineSig = nil;
+                parseInlineReleaseVerify(rawBody, &inlineSha, &inlineSig);
+                __block NSString *shaHex = inlineSha;
+                __block NSString *sigText = inlineSig ?: @"";
+                NSString *verifySource = (inlineSha.length > 0 && inlineSig.length > 0) ? @"inline-body" : @"assets";
+
+                if (!isValidSha256Hex(shaHex) && shaUrlAsset.length > 0) {
+                    dispatch_semaphore_t ssem = dispatch_semaphore_create(0);
+                    NSURLRequest *sreq = [NSURLRequest requestWithURL:[NSURL URLWithString:shaUrlAsset]
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+                    [[[NSURLSession sharedSession] dataTaskWithRequest:sreq completionHandler:^(NSData *sd, NSURLResponse *sr, NSError *se) {
+                        NSHTTPURLResponse *shr = (NSHTTPURLResponse *)sr;
+                        if (!se && sd && shr.statusCode == 200) {
+                            NSString *stxt = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                            shaHex = parseFirstSha256HexFromText(stxt);
+                        }
+                        dispatch_semaphore_signal(ssem);
+                    }] resume];
+                    dispatch_semaphore_wait(ssem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                }
+
+                if (sigText.length == 0 && sigUrlAsset.length > 0) {
+                    dispatch_semaphore_t gsem = dispatch_semaphore_create(0);
+                    NSURLRequest *greq = [NSURLRequest requestWithURL:[NSURL URLWithString:sigUrlAsset]
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+                    [[[NSURLSession sharedSession] dataTaskWithRequest:greq completionHandler:^(NSData *gd, NSURLResponse *gr, NSError *ge) {
+                        NSHTTPURLResponse *ghr = (NSHTTPURLResponse *)gr;
+                        if (!ge && gd && ghr.statusCode == 200) {
+                            NSString *gtxt = [[NSString alloc] initWithData:gd encoding:NSUTF8StringEncoding];
+                            sigText = [gtxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+                        }
+                        dispatch_semaphore_signal(gsem);
+                    }] resume];
+                    dispatch_semaphore_wait(gsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+                }
+
+                uint8_t edPub[UNIXNU_ED25519_PUBKEY_LEN];
+                BOOL needsSig = loadTrustedEd25519PubKey32(edPub, NULL);
+                BOOL shaOk = isValidSha256Hex(shaHex);
+                BOOL sigOk = !needsSig || (shaOk && verifyEd25519FileSignature(shaHex, sigText, edPub));
+                if (shaOk && sigOk) {
+                    NSString *cleanBody = stripInlineReleaseVerify(rawBody);
+                    NSString *body = cleanBody.length > 0
+                        ? cleanBody : @"UniXNU 驱动自检与 AI 驱动补全任务书生成器（19 项深度自检 + 交互硬件实验室）。";
+                    NSMutableDictionary *du = [@{
+                        @"id": @"unixnu-doctor",
+                        @"name": @"UniXNU Doctor（驱动自检与 AI 助手）",
+                        @"category": @"app",
+                        @"tier": @"recommended",
+                        @"version": tag,
+                        @"kind": @"app_zip",
+                        @"url": zipUrl,
+                        @"size_bytes": zipSize,
+                        @"sha256": shaHex,
+                        @"install_path": kDoctorInstallPath,
+                        @"notes": body,
+                    } mutableCopy];
+                    if (sigText.length > 0) du[@"ed25519_sig"] = sigText;
+                    doctorDict = du;
+                    probeStatus = [NSString stringWithFormat:@"available (%@, installed=%@, source=%@, sig=ok)",
+                                   tag, installed ? localDiskVer : @"no", verifySource];
+                } else {
+                    probeStatus = [NSString stringWithFormat:@"verify-failed (%@, source=%@, sha=%@, sig=%@)",
+                                   tag, verifySource, shaOk ? @"ok" : @"missing/timeout",
+                                   sigText.length > 0 ? (sigOk ? @"ok" : @"invalid") : @"missing/timeout"];
+                }
+            } else {
+                probeStatus = [NSString stringWithFormat:@"missing-zip-asset (%@)", tag];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.doctorProbeStatus = probeStatus;
+            self.doctorUpdateItem = doctorDict;
+            [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+            if (doctorDict && shouldNotify) {
+                [self postNotification:@"UniXNU Doctor 有新版本"
+                                  body:[NSString stringWithFormat:@"发现 UniXNU Doctor %@，打开更新器即可一键安装/更新。", doctorDict[@"version"] ?: @""]];
             }
         });
     }] resume];
@@ -6316,8 +6497,9 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
     [self probeLoadedLaunchDaemons];
     [self.spinner startAnimation:nil];
     BOOL isUserTriggered = (sender != nil);
-    // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release
+    // 自更新与配套工具探测与个人 Fork/PAT、通道无关：每次检查更新都探测官方 Updater 与 Doctor Release
     [self fetchUpdaterSelfUpdateNotify:!isUserTriggered];
+    [self fetchDoctorCompanionUpdateNotify:!isUserTriggered];
     // 官方用户态组件清单独立于个人仓库/PAT/自定义上游，任何通道都刷新一次，
     // 这样「其他可用更新」里的旋转/SEP/Gunyah/灵动岛不会因个人配置或构建失败而消失。
     [self fetchOfficialUserlandChangelog];

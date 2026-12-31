@@ -2848,6 +2848,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSUInteger stagedCount = 0;
         NSUInteger dispatchedCount = 0;
         BOOL selfUpdated = NO;
+        BOOL needsTrustCacheRepack = NO;
         NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
         NSMutableOrderedSet<NSString *> *launchdLabelsToActivate = [NSMutableOrderedSet orderedSet];
 
@@ -3759,7 +3760,9 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                         char *mkRegDir[] = { "-d", "-m", "0755", "-o", "root", "-g", "wheel", "/Library/Application Support/UniXNUUpdater", NULL };
                         (void)runRootBinary(auth, "/usr/bin/install", mkRegDir);
                         char *instRegArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpReg.fileSystemRepresentation, (char *)kTrustRegistryPath.fileSystemRepresentation, NULL };
-                        (void)runRootBinary(auth, "/usr/bin/install", instRegArgs);
+                        if (runRootBinary(auth, "/usr/bin/install", instRegArgs) == errAuthorizationSuccess) {
+                            needsTrustCacheRepack = YES;
+                        }
                     }
                 }
             }
@@ -3799,6 +3802,30 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 char *kcArgs[] = { "kickstart", "-k", (char *)sysTarget.UTF8String, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
+        }
+
+        // If a TrustCache-dependent binary (e.g. uke-bind-mount) was installed and dry-run is off,
+        // automatically repack active vendor_boot TrustCache into the inactive slot so it works on next reboot.
+        if (!errMsg && !selfUpdated && needsTrustCacheRepack && auth &&
+            kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
+            self.dryRunSwitch.state == NSControlStateValueOff) {
+            AuthorizationRef handoffAuth = auth;
+            auth = NULL;
+            [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.userlandBusy = NO;
+                NSMutableArray<NSDictionary *> *remaining = [NSMutableArray array];
+                for (NSDictionary *pItem in self.pendingUserlandUpdates) {
+                    if (![completedItems containsObject:pItem]) [remaining addObject:pItem];
+                }
+                self.pendingUserlandUpdates = remaining.count ? remaining : nil;
+                if (remaining.count > 0) [self refreshUserlandCardUI];
+                else [self setUserlandCardVisible:NO];
+                [self releaseAuthRef];
+                self.authRef = handoffAuth;
+                [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:nil];
+            });
+            return;
         }
 
         if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
@@ -6848,6 +6875,11 @@ didFinishDownloadingToURL:(NSURL *)location {
                 @"  m=re.search(r'^CDHash=([0-9a-fA-F]{40})\\b',cs.stderr+'\\n'+cs.stdout,re.M)\n"
                 @"  if not m: raise SystemExit('failed to extract CDHash for NativeAdrenoMetalV2')\n"
                 @"  reg['components']['nativemetal-v2']=[m.group(1).lower()]\n"
+                @"di_bm='/private/var/ngpu/npu/bin/uke-bind-mount'\n"
+                @"if os.path.isfile(di_bm) and not reg.get('components',{}).get('dynamic-island'):\n"
+                @"  cs=subprocess.run(['/usr/bin/codesign','-dvvv',di_bm],capture_output=True,text=True)\n"
+                @"  m=re.search(r'^CDHash=([0-9a-fA-F]{40})\\b',cs.stderr+'\\n'+cs.stdout,re.M)\n"
+                @"  if m: reg.setdefault('components',{})['dynamic-island']=[m.group(1).lower()]\n"
                 @"def rebuild_gpuaddon(old_bytes,bdir):\n"
                 @"  if len(old_bytes)<24 or old_bytes[:8]!=b'NGPUADD2': raise SystemExit('invalid NGPUADD2 gpuaddon')\n"
                 @"  cnt,rsv,tot=struct.unpack_from('<IIQ',old_bytes,8)\n"

@@ -1339,6 +1339,13 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
     return NO;
 }
 
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    if (!flag) {
+        [self showWindow:nil];
+    }
+    return YES;
+}
+
 - (void)parseArgs {
     self.manifestSource = kDefaultManifestPath;
     self.localChannelUnlocked = NO;
@@ -1492,6 +1499,9 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
 
 - (IBAction)showWindow:(id)sender {
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.window.isMiniaturized) {
+        [self.window deminiaturize:nil];
+    }
     [self.window makeKeyAndOrderFront:nil];
 }
 

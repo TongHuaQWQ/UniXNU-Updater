@@ -64,6 +64,23 @@ static NSDictionary<NSString *, NSString *> *loadLocalComponentVersions(void) {
     return [comps isKindOfClass:[NSDictionary class]] ? comps : @{};
 }
 
+static NSSet<NSString *> *loadLocalDevSuppressSet(void) {
+    NSData *d = [NSData dataWithContentsOfFile:kComponentVersionsPath];
+    if (!d) return [NSSet set];
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return [NSSet set];
+    id arr = obj[@"dev_suppress"];
+    if (![arr isKindOfClass:[NSArray class]]) return [NSSet set];
+    NSMutableSet<NSString *> *out = [NSMutableSet set];
+    for (id el in arr) {
+        if ([el isKindOfClass:[NSString class]]) {
+            NSString *s = [(NSString *)el stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (s.length > 0) [out addObject:s];
+        }
+    }
+    return [out copy];
+}
+
 static NSComparisonResult compareSemVer(NSString *a, NSString *b) {
     NSString *sa = [[a ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     NSString *sb = [[b ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
@@ -2121,6 +2138,7 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         return;
     }
     NSDictionary<NSString *, NSString *> *localVers = loadLocalComponentVersions();
+    NSSet<NSString *> *devSuppress = loadLocalDevSuppressSet();
     NSMutableDictionary<NSString *, NSString *> *catalogVers = [NSMutableDictionary dictionary];
     NSArray *catComps = [self.upstreamCatalogJson isKindOfClass:[NSDictionary class]] ? self.upstreamCatalogJson[@"components"] : nil;
     if ([catComps isKindOfClass:[NSArray class]]) {
@@ -2160,6 +2178,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSString *path = item[@"install_path"] ?: @"";
         NSString *wantSha = [item[@"sha256"] lowercaseString] ?: @"";
         NSString *kind = item[@"kind"] ?: @"file";
+        if (compId.length > 0 && ![kind isEqualToString:@"app_self_update"] && [devSuppress containsObject:compId]) {
+            continue; // Root-owned developer suppression via component-versions.json "dev_suppress"
+        }
         NSString *localVer = (compId.length > 0 && [localVers[compId] isKindOfClass:[NSString class]]) ? localVers[compId] : @"";
         NSString *remoteSemVer = isSemVerString(item[@"version"]) ? item[@"version"] : (catalogVers[compId] ?: @"");
         BOOL onDisk = NO;
@@ -2321,6 +2342,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         for (NSDictionary *sp in daemonSpecs) {
             NSString *lbl = sp[@"label"];
             if (![self.unloadedDaemonLabels containsObject:lbl]) continue;
+            NSString *repairId = [NSString stringWithFormat:@"repair-%@", lbl];
+            if ([devSuppress containsObject:repairId] || [devSuppress containsObject:lbl]) continue;
             NSString *plistPath = [NSString stringWithFormat:@"/Library/LaunchDaemons/%@.plist", lbl];
             if (![hfm fileExistsAtPath:plistPath]) continue;
             // Skip if a file update for this plist is already in pending (installing it will auto-bootstrap)
@@ -2357,7 +2380,10 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             break;
         }
     }
-    if (!hasAuthInPending && ([self ghUserRepo].length == 0 || loadGitHubPAT().length == 0)) {
+    if (!hasAuthInPending &&
+        ![devSuppress containsObject:@"apple-auth-store"] &&
+        ![devSuppress containsObject:@"apple-auth-store-setup-hint"] &&
+        ([self ghUserRepo].length == 0 || loadGitHubPAT().length == 0)) {
         NSFileManager *afm = [NSFileManager defaultManager];
         BOOL authComplete = [afm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
                             [afm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
@@ -2919,9 +2945,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
     NSData *oldData = [NSData dataWithContentsOfFile:kComponentVersionsPath];
     if (oldData) {
         id parsed = [NSJSONSerialization JSONObjectWithData:oldData options:0 error:nil];
-        if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
             ledger = [parsed mutableCopy];
-            ledger[@"components"] = [parsed[@"components"] mutableCopy];
+            if ([parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
+                ledger[@"components"] = [parsed[@"components"] mutableCopy];
+            } else {
+                ledger[@"components"] = [NSMutableDictionary dictionary];
+            }
         }
     }
     ledger[@"components"][compId] = ver;

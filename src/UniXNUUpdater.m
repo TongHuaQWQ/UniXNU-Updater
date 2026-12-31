@@ -1231,6 +1231,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSDictionary  *officialChangelogJson;
 @property (assign) BOOL           continueKernelUpdateAfterUserland;
 @property (strong) NSString      *pendingCoupledGpuBundlePath;
+@property (strong) NSSet<NSString *> *unloadedDaemonLabels;
 @property (strong) NSString      *upstreamLatestTag;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
 @property (assign) BOOL           localChannelUnlocked;
@@ -2236,6 +2237,17 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             }
         }
 
+        if (!onDisk && ![kind isEqualToString:@"app_self_update"] && ![kind isEqualToString:@"uefi_boot_zip"]) {
+            NSMutableDictionary *mut = [item mutableCopy];
+            mut[@"missing_on_disk"] = @YES;
+            if (![mut[@"tier"] isKindOfClass:[NSString class]]) {
+                if ([compId isEqualToString:@"apple-auth-store"] || [compId isEqualToString:@"nativemetal-v2"]) {
+                    mut[@"tier"] = @"recommended";
+                }
+            }
+            item = mut;
+        }
+
         // Check if this component is mandatory with the current kernel major update
         NSDictionary *reqRule = (compId.length > 0) ? mandatoryMap[compId] : nil;
         if (reqRule) {
@@ -2255,6 +2267,76 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         }
         [pending addObject:item];
     }
+
+    // Health check 1: detect installed LaunchDaemons that are NOT loaded in launchd (e.g. AI copied files without bootstrap)
+    if (self.unloadedDaemonLabels.count > 0) {
+        NSArray<NSDictionary *> *daemonSpecs = @[
+            @{ @"label": @"com.uke.sep-sync", @"name": @"修复未启动服务：MinimalAppleSEP 密码同步", @"tier": @"required", @"category": @"sep" },
+            @{ @"label": @"com.uke.rotationsync", @"name": @"修复未启动服务：四向自动旋转", @"tier": @"recommended", @"category": @"rotation" },
+            @{ @"label": @"org.unixnu.dynamic-island", @"name": @"修复未启动服务：灵动岛守护", @"tier": @"recommended", @"category": @"npu" },
+        ];
+        NSFileManager *hfm = [NSFileManager defaultManager];
+        for (NSDictionary *sp in daemonSpecs) {
+            NSString *lbl = sp[@"label"];
+            if (![self.unloadedDaemonLabels containsObject:lbl]) continue;
+            NSString *plistPath = [NSString stringWithFormat:@"/Library/LaunchDaemons/%@.plist", lbl];
+            if (![hfm fileExistsAtPath:plistPath]) continue;
+            // Skip if a file update for this plist is already in pending (installing it will auto-bootstrap)
+            BOOL alreadyQueued = NO;
+            for (NSDictionary *pItem in pending) {
+                if ([[pItem[@"install_path"] description] isEqualToString:plistPath]) {
+                    alreadyQueued = YES;
+                    break;
+                }
+            }
+            if (!alreadyQueued) {
+                [pending addObject:@{
+                    @"id": [NSString stringWithFormat:@"repair-%@", lbl],
+                    @"name": sp[@"name"],
+                    @"version": @"服务未加载",
+                    @"tier": sp[@"tier"],
+                    @"kind": @"repair_service",
+                    @"service_label": lbl,
+                    @"category": sp[@"category"],
+                    @"missing_on_disk": @YES,
+                    @"size_bytes": @0,
+                    @"notes": [NSString stringWithFormat:@"检测到 %@ 已安装但未加载到 launchd，点击一键即可 bootstrap + kickstart 恢复生效（无需重新下载）。", lbl],
+                }];
+            }
+        }
+    }
+
+    // Health check 2: when personal Fork/PAT is not yet configured and AppleAuthStore 4-piece stack is missing,
+    // surface a gentle setup hint so first-time users know they can enable Apple ID / App Store / iCloud.
+    BOOL hasAuthInPending = NO;
+    for (NSDictionary *pItem in pending) {
+        if ([[pItem[@"id"] description] isEqualToString:@"apple-auth-store"]) {
+            hasAuthInPending = YES;
+            break;
+        }
+    }
+    if (!hasAuthInPending && ([self ghUserRepo].length == 0 || loadGitHubPAT().length == 0)) {
+        NSFileManager *afm = [NSFileManager defaultManager];
+        BOOL authComplete = [afm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+                            [afm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
+                            [afm fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"] &&
+                            [afm fileExistsAtPath:@"/usr/local/bin/unixnu-nacd"];
+        if (!authComplete) {
+            [pending addObject:@{
+                @"id": @"apple-auth-store-setup-hint",
+                @"name": @"AppleAuthStore 四件套（Apple ID / App Store / iCloud）",
+                @"version": @"需先配置仓库",
+                @"tier": @"recommended",
+                @"kind": @"setup_hint",
+                @"category": @"sep",
+                @"missing_on_disk": @YES,
+                @"default_unchecked": @YES,
+                @"size_bytes": @0,
+                @"notes": @"本机缺少 AppleAuthStore 四件套。勾选并点击按钮将打开配置页面，填入你的个人 Fork 仓库与 PAT 后即可一键云端构建并安装。",
+            }];
+        }
+    }
+
     self.pendingUserlandUpdates = pending;
     [self refreshUserlandCardUI];
 }
@@ -2287,18 +2369,38 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
 
     BOOL allStageOnly = YES;
     BOOL allDispatchOnly = YES;
+    BOOL allSetupHintOnly = YES;
     BOOL hasDispatch = NO;
     BOOL hasSelfUpdate = NO;
+    NSUInteger missingReqCount = 0;
+    NSUInteger missingRecCount = 0;
     for (NSDictionary *item in pending) {
         NSString *k = item[@"kind"] ?: @"file";
         if (![k isEqualToString:@"bundle_stage"]) allStageOnly = NO;
         if (![k isEqualToString:@"workflow_dispatch"]) allDispatchOnly = NO;
+        if (![k isEqualToString:@"setup_hint"]) allSetupHintOnly = NO;
         if ([k isEqualToString:@"workflow_dispatch"]) hasDispatch = YES;
         if ([k isEqualToString:@"app_self_update"]) hasSelfUpdate = YES;
+        if ([item[@"missing_on_disk"] boolValue] && ![k isEqualToString:@"setup_hint"]) {
+            NSString *tier = [item[@"tier"] isKindOfClass:[NSString class]] ? item[@"tier"] : @"";
+            if ([tier isEqualToString:@"required"]) missingReqCount++;
+            else if ([tier isEqualToString:@"recommended"] || [k isEqualToString:@"repair_service"]) missingRecCount++;
+        }
     }
-    if (pending.count == 1) {
+    NSUInteger missingImportantCount = missingReqCount + missingRecCount;
+    if (missingImportantCount > 0 && !hasSelfUpdate) {
+        self.userlandTitle.stringValue = missingReqCount > 0
+            ? [NSString stringWithFormat:@"检测到缺少 %lu 项必装/推荐系统组件", (unsigned long)missingImportantCount]
+            : [NSString stringWithFormat:@"检测到缺少 %lu 项推荐系统组件", (unsigned long)missingImportantCount];
+        self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"包含 %@ 等 · 共 %lu 项可一键补齐（修复漏装或未启动服务）",
+                                             firstName, (unsigned long)pending.count];
+        self.userlandSubtitle.textColor = (missingReqCount > 0) ? [NSColor systemRedColor] : [NSColor systemOrangeColor];
+        self.userlandInstallButton.title = @"一键补齐";
+    } else if (pending.count == 1) {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"其他可用更新", firstName];
-        if (allDispatchOnly) {
+        if (allSetupHintOnly) {
+            self.userlandSubtitle.stringValue = @"本机缺少 Apple ID 套件 · 点击右侧前往配置个人 Fork 与 PAT";
+        } else if (allDispatchOnly) {
             self.userlandSubtitle.stringValue = [NSString stringWithFormat:@"%@ · 点击右侧「触发构建」自动云端编译",
                                                 firstVer.length ? firstVer : @"个人 Fork 尚未构建"];
         } else if (hasSelfUpdate) {
@@ -2308,6 +2410,10 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
                 ? [NSString stringWithFormat:@"版本 %@ · %@ · 校验暂存（需配套 trustcache）", firstVer, sizeStr]
                 : [NSString stringWithFormat:@"版本 %@ · %@ · 免重启热更新", firstVer, sizeStr];
         }
+        self.userlandSubtitle.textColor = allSetupHintOnly ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
+        self.userlandInstallButton.title = allSetupHintOnly
+            ? @"前往配置"
+            : (allDispatchOnly ? @"触发构建" : (allStageOnly ? @"下载校验" : (hasSelfUpdate ? @"立即更新" : @"立即安装")));
     } else {
         self.userlandTitle.stringValue = [NSString stringWithFormat:@"其他可用更新（%lu 项组件）", (unsigned long)pending.count];
         if (allDispatchOnly) {
@@ -2320,11 +2426,11 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
                 ? [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 校验暂存", firstName, sizeStr]
                 : [NSString stringWithFormat:@"包含 %@ 等 · 共 %@ · 可一键更新", firstName, sizeStr];
         }
+        self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
+        self.userlandInstallButton.title = allDispatchOnly
+            ? @"触发构建"
+            : (allStageOnly ? @"下载校验" : @"立即安装");
     }
-    self.userlandSubtitle.textColor = [NSColor secondaryLabelColor];
-    self.userlandInstallButton.title = allDispatchOnly
-        ? @"触发构建"
-        : (allStageOnly ? @"下载校验" : (hasSelfUpdate && pending.count == 1 ? @"立即更新" : @"立即安装"));
     self.userlandInstallButton.enabled = !self.userlandBusy;
     [self setUserlandCardVisible:YES];
 }
@@ -2472,16 +2578,26 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         nameL.lineBreakMode = NSLineBreakByTruncatingTail;
         [row addSubview:nameL];
 
+        BOOL isMissingOnDisk = [item[@"missing_on_disk"] boolValue];
+        NSString *itemTier = [item[@"tier"] isKindOfClass:[NSString class]] ? item[@"tier"] : @"";
+        NSString *itemKind = item[@"kind"] ?: @"file";
+        NSString *itemPath = item[@"install_path"] ?: @"";
+        BOOL isRepairSvc = [itemKind isEqualToString:@"repair_service"];
+        BOOL isSetupHint = [itemKind isEqualToString:@"setup_hint"];
         NSString *metaStr = ver.length
-            ? [NSString stringWithFormat:@"%@ · %@ · %@", catLabel ?: @"组件", ver, szStr]
-            : [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"组件", szStr];
+            ? [NSString stringWithFormat:@"%@ · %@ · %@", catLabel ?: @"组件", ver, isRepairSvc ? @"本地修复" : (isSetupHint ? @"引导配置" : szStr)]
+            : [NSString stringWithFormat:@"%@ · %@", catLabel ?: @"组件", isRepairSvc ? @"本地修复" : (isSetupHint ? @"引导配置" : szStr)];
         if (isMandatory) {
             metaStr = [metaStr stringByAppendingString:@" · 随内核强制更新"];
+        } else if (isRepairSvc) {
+            metaStr = [metaStr stringByAppendingString:@" · 服务未启动（点击一键拉起）"];
+        } else if (isMissingOnDisk && [itemTier isEqualToString:@"required"]) {
+            metaStr = [metaStr stringByAppendingString:@" · 本机缺失（必装）"];
+        } else if (isMissingOnDisk && [itemTier isEqualToString:@"recommended"]) {
+            metaStr = [metaStr stringByAppendingString:@" · 本机缺失（推荐）"];
         } else if (isLocalDev) {
             metaStr = [metaStr stringByAppendingString:@" · 本地开发版（默认不覆盖）"];
         }
-        NSString *itemKind = item[@"kind"] ?: @"file";
-        NSString *itemPath = item[@"install_path"] ?: @"";
         BOOL itemNeedsReboot = [itemKind isEqualToString:@"uefi_boot_zip"] ||
                                [itemKind isEqualToString:@"auth_store_zip"] ||
                                [itemKind isEqualToString:@"bundle_stage"] ||
@@ -2492,7 +2608,9 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
         NSTextField *metaL = [NSTextField labelWithString:metaStr];
         metaL.frame = NSMakeRect(textX, 29, textW, 15);
         metaL.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        metaL.textColor = isMandatory ? [NSColor systemRedColor] : ((isLocalDev || isWfDispatch) ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor]);
+        BOOL isRedBadge = isMandatory || (isMissingOnDisk && [itemTier isEqualToString:@"required"]);
+        BOOL isOrangeBadge = isLocalDev || isWfDispatch || isRepairSvc || isSetupHint || (isMissingOnDisk && [itemTier isEqualToString:@"recommended"]);
+        metaL.textColor = isRedBadge ? [NSColor systemRedColor] : (isOrangeBadge ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor]);
         metaL.lineBreakMode = NSLineBreakByTruncatingTail;
         [row addSubview:metaL];
 
@@ -2794,6 +2912,11 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (IBAction)installUserlandUpdates:(id)sender {
     if (self.userlandBusy || self.pendingUserlandUpdates.count == 0) return;
+    if (self.pendingUserlandUpdates.count == 1 &&
+        [self.pendingUserlandUpdates.firstObject[@"kind"] isEqualToString:@"setup_hint"]) {
+        [self openGitHubConfig:sender];
+        return;
+    }
     NSMutableArray<NSDictionary *> *defaultChosen = [NSMutableArray array];
     for (NSDictionary *it in self.pendingUserlandUpdates) {
         if (![it[@"local_dev_override"] boolValue] && ![it[@"default_unchecked"] boolValue]) {
@@ -2809,12 +2932,22 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
 
 - (void)installSelectedUserlandItems:(NSArray<NSDictionary *> *)selectedItems {
     if (self.userlandBusy || selectedItems.count == 0) return;
-    NSArray<NSDictionary *> *items = [selectedItems copy];
+    BOOL hasSetupHint = NO;
+    NSMutableArray<NSDictionary *> *realItems = [NSMutableArray array];
+    for (NSDictionary *it in selectedItems) {
+        if ([it[@"kind"] isEqualToString:@"setup_hint"]) hasSetupHint = YES;
+        else [realItems addObject:it];
+    }
+    if (realItems.count == 0) {
+        if (hasSetupHint) [self openGitHubConfig:nil];
+        return;
+    }
+    NSArray<NSDictionary *> *items = [realItems copy];
     BOOL isGitHubMode = [self isGitHubChannelSelected];
     BOOL needsRootAuth = NO;
     for (NSDictionary *item in items) {
         NSString *k = item[@"kind"] ?: @"file";
-        if ([k isEqualToString:@"workflow_dispatch"]) continue;
+        if ([k isEqualToString:@"workflow_dispatch"] || [k isEqualToString:@"setup_hint"]) continue;
         if (![k isEqualToString:@"bundle_stage"]) { needsRootAuth = YES; break; }
         if (kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
             self.dryRunSwitch.state == NSControlStateValueOff) {
@@ -2876,6 +3009,13 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             NSString *mode = item[@"mode"] ?: @"0755";
             NSString *svc = item[@"restart_service"] ?: @"";
             NSString *kind = item[@"kind"] ?: @"file";
+            if ([kind isEqualToString:@"repair_service"]) {
+                NSString *lbl = [item[@"service_label"] isKindOfClass:[NSString class]] ? item[@"service_label"] : @"";
+                if (lbl.length > 0) [launchdLabelsToActivate addObject:lbl];
+                installedCount++;
+                [completedItems addObject:item];
+                continue;
+            }
             if ([kind isEqualToString:@"workflow_dispatch"]) {
                 NSString *wf = item[@"workflow"] ?: @"";
                 NSString *repo = [self ghUserRepo];
@@ -3807,6 +3947,14 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 char *kcArgs[] = { "kickstart", "-k", (char *)sysTarget.UTF8String, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
+            NSSet<NSString *> *activatedSet = [NSSet setWithArray:launchdLabelsToActivate.array];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.unloadedDaemonLabels.count > 0) {
+                    NSMutableSet<NSString *> *m = [self.unloadedDaemonLabels mutableCopy];
+                    [m minusSet:activatedSet];
+                    self.unloadedDaemonLabels = [m copy];
+                }
+            });
         }
 
         // Unified post-batch handoff after ALL selected files/daemons are installed & bootstrapped:
@@ -6134,12 +6282,33 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
     }
 }
 
+- (void)probeLoadedLaunchDaemons {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSMutableSet<NSString *> *unloaded = [NSMutableSet set];
+        for (NSString *lbl in @[@"com.uke.sep-sync", @"com.uke.rotationsync", @"org.unixnu.dynamic-island"]) {
+            NSString *plistPath = [NSString stringWithFormat:@"/Library/LaunchDaemons/%@.plist", lbl];
+            if (![fm fileExistsAtPath:plistPath]) continue;
+            NSString *out = runQuickToolOutput(@"/bin/launchctl", @[@"print", [NSString stringWithFormat:@"system/%@", lbl]]);
+            if (out.length == 0) {
+                [unloaded addObject:lbl];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.unloadedDaemonLabels = [unloaded copy];
+            [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+        });
+    });
+}
+
 - (IBAction)checkForUpdate:(id)sender {
     if (self.busy || self.readyToReboot || self.localBuildRunning) return;
     [self refreshSlotStatus];
     // 热插拔支持：每次点击「检查更新」实时重读本地 component-versions.json 台账并重算列表，
     // 删掉/恢复该文件无需重启 App 即可立即切换普通用户与开发者视角。
     [self evaluateUserlandUpdatesFromManifest:(self.manifest ?: @{})];
+    // 后台检测已安装但未加载进 launchd 的用户态守护（防 AI 漏执行 bootstrap）
+    [self probeLoadedLaunchDaemons];
     [self.spinner startAnimation:nil];
     BOOL isUserTriggered = (sender != nil);
     // 自更新探测与个人 Fork/PAT、通道无关：每次检查更新都顺带看一下官方 Updater Release

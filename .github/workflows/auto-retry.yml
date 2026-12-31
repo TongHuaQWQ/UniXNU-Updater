@@ -1,0 +1,38 @@
+name: Auto Retry Failed Updater Build
+
+on:
+  workflow_run:
+    workflows: ["Build UniXNU Updater"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled' ||
+       github.event.workflow_run.conclusion == 'timed_out') &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wait briefly and re-run failed/cancelled jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          echo "Run ${RUN_ID} ended with '${CONCLUSION}' (attempt ${ATTEMPT}/3). Waiting 20s before retry..."
+          sleep 20
+          if gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs" >/dev/null 2>&1; then
+            echo "Triggered rerun-failed-jobs for run ${RUN_ID}."
+          else
+            echo "rerun-failed-jobs unavailable, falling back to full rerun for run ${RUN_ID}..."
+            gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun"
+            echo "Triggered full rerun for run ${RUN_ID}."
+          fi

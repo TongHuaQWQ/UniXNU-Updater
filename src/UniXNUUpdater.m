@@ -27,6 +27,9 @@ static NSString *const kComponentVersionsPath = @"/Library/Application Support/U
 static NSString *const kKeychainService     = @"org.unixnu.ota-updater.github-pat";
 static NSString *const kKeychainAccount     = @"github-pat";
 
+static NSString *extractCodeSignCDHash40(NSString *path);
+static BOOL isValidCDHash40(NSString *s);
+
 static NSString *appBundleVersionString(void) {
     NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     return (v.length > 0) ? v : @"0.3.5";
@@ -1537,6 +1540,13 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
         for (NSString *p in @[
             @"/usr/local/bin/uke-rotationsync",
             @"/Library/LaunchDaemons/com.uke.rotationsync.plist",
+            @"/usr/local/bin/uke-sep-tool",
+            @"/Library/LaunchDaemons/com.uke.sep-sync.plist",
+            @"/usr/local/bin/uke-vmm",
+            @"/usr/local/bin/uke-linux",
+            @"/private/var/ngpu/npu/bin/uke-island-setup",
+            @"/private/var/ngpu/npu/bin/uke-bind-mount",
+            @"/Library/LaunchDaemons/org.unixnu.dynamic-island.plist",
             @"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib",
             @"/usr/local/bin/unixnu-anisetted",
             @"/usr/local/bin/unixnu-sapd",
@@ -1551,7 +1561,88 @@ static NSString *normalizeGitHubRepo(NSString *raw) {
             @"/Library/GPUBundles/TurnipDarwinWSI.bundle/Contents/MacOS/TurnipDarwinWSI"
         ]) {
             BOOL ex = [dfm fileExistsAtPath:p];
-            [rep appendFormat:@"- %@: %@\n", p, ex ? (sha256OfFile(p) ?: @"<unreadable>") : @"<absent>"];
+            if (!ex) {
+                [rep appendFormat:@"- %@: <absent>\n", p];
+            } else {
+                NSDictionary *attr = [dfm attributesOfItemAtPath:p error:nil];
+                unsigned long perm = attr ? ([attr filePosixPermissions] & 07777UL) : 0UL;
+                unsigned long uid = attr ? [attr[NSFileOwnerAccountID] unsignedLongValue] : 0UL;
+                unsigned long gid = attr ? [attr[NSFileGroupOwnerAccountID] unsignedLongValue] : 0UL;
+                unsigned long long fsz = attr ? [attr fileSize] : 0ULL;
+                NSString *sha = sha256OfFile(p) ?: @"<unreadable>";
+                NSString *cdh = @"";
+                if (![p hasSuffix:@".plist"] && ![p hasSuffix:@".p12"] && ![p hasSuffix:@".conf"] && ![p hasSuffix:@".so"]) {
+                    NSString *c = extractCodeSignCDHash40(p);
+                    if (c.length == 40) cdh = [NSString stringWithFormat:@" cdhash=%@", c];
+                }
+                [rep appendFormat:@"- %@: mode=%04lo owner=%lu:%lu size=%llu sha256=%@%@\n", p, perm, uid, gid, fsz, sha, cdh];
+            }
+        }
+
+        [rep appendString:@"\n## LaunchDaemons Runtime Status\n"];
+        for (NSString *lbl in @[
+            @"com.uke.rotationsync",
+            @"com.uke.sep-sync",
+            @"org.unixnu.dynamic-island",
+            @"org.unixnu.anisetted",
+            @"org.unixnu.sapd",
+            @"org.unixnu.nacd"
+        ]) {
+            NSString *target = [NSString stringWithFormat:@"system/%@", lbl];
+            NSString *out = runQuickToolOutput(@"/bin/launchctl", @[@"print", target]);
+            if (out.length == 0) {
+                [rep appendFormat:@"- %@: <not loaded in launchd>\n", lbl];
+            } else {
+                NSMutableArray<NSString *> *picked = [NSMutableArray array];
+                for (NSString *ln in [out componentsSeparatedByString:@"\n"]) {
+                    NSString *tr = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    if ([tr hasPrefix:@"state ="] || [tr hasPrefix:@"pid ="] ||
+                        [tr hasPrefix:@"last exit code ="] || [tr hasPrefix:@"program ="] ||
+                        [tr hasPrefix:@"runs ="]) {
+                        [picked addObject:tr];
+                    }
+                }
+                [rep appendFormat:@"- %@: %@\n", lbl, picked.count ? [picked componentsJoinedByString:@" | "] : @"<loaded>"];
+            }
+        }
+
+        [rep appendString:@"\n## Feature Probes & Recent Logs\n"];
+        if ([dfm isExecutableFileAtPath:@"/usr/local/bin/uke-rotationsync"]) {
+            NSString *rotSt = runQuickToolOutput(@"/usr/local/bin/uke-rotationsync", @[@"--status"]);
+            [rep appendFormat:@"uke-rotationsync --status:\n%@\n", rotSt.length ? rotSt : @"<empty/failed>"];
+        } else {
+            [rep appendString:@"uke-rotationsync --status: <not executable/absent>\n"];
+        }
+        if ([dfm isExecutableFileAtPath:@"/usr/local/bin/uke-sep-tool"]) {
+            NSString *sepSt = runQuickToolOutput(@"/usr/local/bin/uke-sep-tool", @[@"status"]);
+            [rep appendFormat:@"uke-sep-tool status:\n%@\n", sepSt.length ? sepSt : @"<empty/failed>"];
+        } else {
+            [rep appendString:@"uke-sep-tool status: <not executable/absent>\n"];
+        }
+        NSString *mbaStat = runQuickToolOutput(@"/usr/bin/stat", @[@"-f", @"%N fstype=%T mode=%Lp", @"/System/Library/CoreServices/MenuBarAgent.app"]);
+        [rep appendFormat:@"MenuBarAgent.app stat: %@\n", mbaStat.length ? mbaStat : @"<unavailable>"];
+        [rep appendFormat:@"dynamic_island_disabled_flag: %@\n", [dfm fileExistsAtPath:@"/private/var/db/uke-dynamic-island-disabled"] ? @"yes" : @"no"];
+        NSString *diLog = [NSString stringWithContentsOfFile:@"/var/log/uke-dynamic-island.log" encoding:NSUTF8StringEncoding error:nil];
+        if (diLog.length > 0) {
+            NSArray<NSString *> *lines = [diLog componentsSeparatedByString:@"\n"];
+            NSUInteger start = (lines.count > 40) ? (lines.count - 40) : 0;
+            NSString *tail = [[lines subarrayWithRange:NSMakeRange(start, lines.count - start)] componentsJoinedByString:@"\n"];
+            [rep appendFormat:@"uke-dynamic-island.log (tail):\n%@\n", tail];
+        } else {
+            [rep appendString:@"uke-dynamic-island.log: <absent/empty>\n"];
+        }
+        NSString *nacLog = [NSString stringWithContentsOfFile:@"/private/var/tmp/unixnu-nacd.log" encoding:NSUTF8StringEncoding error:nil];
+        if (nacLog.length > 0) {
+            NSArray<NSString *> *lines = [nacLog componentsSeparatedByString:@"\n"];
+            NSUInteger start = (lines.count > 25) ? (lines.count - 25) : 0;
+            NSString *tail = [[lines subarrayWithRange:NSMakeRange(start, lines.count - start)] componentsJoinedByString:@"\n"];
+            [rep appendFormat:@"unixnu-nacd.log (tail):\n%@\n", tail];
+        }
+        [rep appendFormat:@"pending_userland_count: %lu\n", (unsigned long)self.pendingUserlandUpdates.count];
+        for (NSDictionary *pu in self.pendingUserlandUpdates) {
+            [rep appendFormat:@"  - id=%@ ver=%@ kind=%@ mandatory=%@\n",
+             pu[@"id"] ?: @"?", pu[@"version"] ?: @"?", pu[@"kind"] ?: @"?",
+             [pu[@"mandatory_with_kernel"] boolValue] ? @"yes" : @"no"];
         }
 
         [rep appendString:@"\n## AppleAuthStore / Installer / Disk Health\n"];
@@ -2758,6 +2849,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSUInteger dispatchedCount = 0;
         BOOL selfUpdated = NO;
         NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
+        NSMutableOrderedSet<NSString *> *launchdLabelsToActivate = [NSMutableOrderedSet orderedSet];
 
         for (NSDictionary *item in items) {
             NSString *name = item[@"name"] ?: @"组件";
@@ -3628,10 +3720,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }
             }
 
-            // Ensure parent directory exists, then install via direct argv[] (zero shell injection).
+            // Ensure parent directory exists with explicit 0755 root:wheel ownership (fixes first-time install under /private/var/ngpu/...).
             NSString *dstDir = [dstPath stringByDeletingLastPathComponent];
-            char *mkdirArgs[] = { "-p", (char *)dstDir.fileSystemRepresentation, NULL };
-            (void)runRootBinary(auth, "/bin/mkdir", mkdirArgs);
+            char *mkdirArgs[] = { "-d", "-m", "0755", "-o", "root", "-g", "wheel", (char *)dstDir.fileSystemRepresentation, NULL };
+            (void)runRootBinary(auth, "/usr/bin/install", mkdirArgs);
 
             // Direct argv[] execution (NO /bin/sh -c, zero shell injection surface!).
             char *instArgs[] = {
@@ -3647,7 +3739,39 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 errMsg = [NSString stringWithFormat:@"安装 %@ 失败 (err=%d)", name, (int)est];
                 break;
             }
-            if (svc.length > 0) {
+            // Register uke-bind-mount CDHash in trust-registry.json so future vendor_boot repacks preserve Dynamic Island bindfs trust.
+            if ([dstPath isEqualToString:@"/private/var/ngpu/npu/bin/uke-bind-mount"]) {
+                NSString *bmCdh = extractCodeSignCDHash40(tmpPath);
+                if (isValidCDHash40(bmCdh)) {
+                    NSMutableDictionary *reg = [@{ @"version": @1, @"components": [NSMutableDictionary dictionary] } mutableCopy];
+                    NSData *oldRegData = [NSData dataWithContentsOfFile:kTrustRegistryPath];
+                    if (oldRegData) {
+                        NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:oldRegData options:0 error:nil];
+                        if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"components"] isKindOfClass:[NSDictionary class]]) {
+                            reg = [parsed mutableCopy];
+                            reg[@"components"] = [parsed[@"components"] mutableCopy];
+                        }
+                    }
+                    reg[@"components"][@"dynamic-island"] = @[bmCdh];
+                    NSData *newRegData = [NSJSONSerialization dataWithJSONObject:reg options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+                    NSString *tmpReg = [stageDir stringByAppendingPathComponent:@"trust-registry-di.json"];
+                    if (newRegData && [newRegData writeToFile:tmpReg atomically:YES]) {
+                        char *mkRegDir[] = { "-d", "-m", "0755", "-o", "root", "-g", "wheel", "/Library/Application Support/UniXNUUpdater", NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", mkRegDir);
+                        char *instRegArgs[] = { "-m", "0644", "-o", "root", "-g", "wheel", (char *)tmpReg.fileSystemRepresentation, (char *)kTrustRegistryPath.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", instRegArgs);
+                    }
+                }
+            }
+            // Collect LaunchDaemon labels so first-time installs get bootout + bootstrap + kickstart AFTER all files (bin + plist) are installed.
+            if ([[dstPath stringByDeletingLastPathComponent] isEqualToString:@"/Library/LaunchDaemons"] && [dstPath hasSuffix:@".plist"]) {
+                NSString *lbl = [[dstPath lastPathComponent] stringByDeletingPathExtension];
+                if (lbl.length > 0) [launchdLabelsToActivate addObject:lbl];
+            }
+            if ([svc hasPrefix:@"system/"]) {
+                NSString *lbl = [svc substringFromIndex:7];
+                if (lbl.length > 0) [launchdLabelsToActivate addObject:lbl];
+            } else if (svc.length > 0) {
                 char *kcArgs[] = { "kickstart", "-k", (char *)svc.UTF8String, NULL };
                 (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
             }
@@ -3658,6 +3782,23 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
             installedCount++;
             [completedItems addObject:item];
+        }
+
+        // Activate all touched LaunchDaemons after every selected binary & plist is in place
+        // (fixes first-time install where `launchctl kickstart` alone fails on unbootstrapped plists).
+        if (!errMsg && auth && launchdLabelsToActivate.count > 0) {
+            NSFileManager *lfm = [NSFileManager defaultManager];
+            for (NSString *lbl in launchdLabelsToActivate) {
+                NSString *plistPath = [NSString stringWithFormat:@"/Library/LaunchDaemons/%@.plist", lbl];
+                if (![lfm fileExistsAtPath:plistPath]) continue;
+                NSString *sysTarget = [NSString stringWithFormat:@"system/%@", lbl];
+                char *boArgs[] = { "bootout", (char *)sysTarget.UTF8String, NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", boArgs);
+                char *bsArgs[] = { "bootstrap", "system", (char *)plistPath.fileSystemRepresentation, NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", bsArgs);
+                char *kcArgs[] = { "kickstart", "-k", (char *)sysTarget.UTF8String, NULL };
+                (void)runRootBinary(auth, "/bin/launchctl", kcArgs);
+            }
         }
 
         if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);

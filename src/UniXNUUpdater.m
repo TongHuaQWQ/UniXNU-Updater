@@ -1230,6 +1230,7 @@ static NSString *runQuickToolOutput(NSString *launchPath, NSArray<NSString *> *a
 @property (strong) NSDictionary  *upstreamCatalogJson;
 @property (strong) NSDictionary  *officialChangelogJson;
 @property (assign) BOOL           continueKernelUpdateAfterUserland;
+@property (strong) NSString      *pendingCoupledGpuBundlePath;
 @property (strong) NSString      *upstreamLatestTag;
 @property (strong) NSMutableArray<NSDictionary *> *standaloneUserlandItems;
 @property (assign) BOOL           localChannelUnlocked;
@@ -2159,7 +2160,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             NSString *dylibPath = @"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib";
             BOOL allPresent = [[NSFileManager defaultManager] fileExistsAtPath:dylibPath] &&
                               [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"] &&
-                              [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
+                              [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"] &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-nacd"];
             onDisk = allPresent;
             if (allPresent && isSemVerString(localVer) && isSemVerString(remoteSemVer) &&
                 compareSemVer(localVer, remoteSemVer) != NSOrderedAscending) {
@@ -2183,7 +2185,8 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             if (compId.length > 0 && isSemVerString(localVer) && isSemVerString(remoteSemVer) &&
                 compareSemVer(localVer, remoteSemVer) != NSOrderedAscending) {
                 BOOL presentOnDisk = ([compId isEqualToString:@"apple-auth-store"] &&
-                                      [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"]) ||
+                                      [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"] &&
+                                      [[NSFileManager defaultManager] fileExistsAtPath:@"/usr/local/bin/unixnu-nacd"]) ||
                                      ([compId isEqualToString:@"nativemetal-v2"] && activeSystemMetalV2ExecPath(nil) != nil) ||
                                      [compId isEqualToString:@"uefi-unified"] || [compId isEqualToString:@"uke-uefi"];
                 if (presentOnDisk) continue;
@@ -2476,6 +2479,15 @@ static NSString *activeSystemMetalV2ExecPath(NSString *execRel) {
             metaStr = [metaStr stringByAppendingString:@" · 随内核强制更新"];
         } else if (isLocalDev) {
             metaStr = [metaStr stringByAppendingString:@" · 本地开发版（默认不覆盖）"];
+        }
+        NSString *itemKind = item[@"kind"] ?: @"file";
+        NSString *itemPath = item[@"install_path"] ?: @"";
+        BOOL itemNeedsReboot = [itemKind isEqualToString:@"uefi_boot_zip"] ||
+                               [itemKind isEqualToString:@"auth_store_zip"] ||
+                               [itemKind isEqualToString:@"bundle_stage"] ||
+                               [itemPath isEqualToString:@"/private/var/ngpu/npu/bin/uke-bind-mount"];
+        if (itemNeedsReboot) {
+            metaStr = [metaStr stringByAppendingString:@" · 需重启生效"];
         }
         NSTextField *metaL = [NSTextField labelWithString:metaStr];
         metaL.frame = NSMakeRect(textX, 29, textW, 15);
@@ -2849,6 +2861,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
         NSUInteger dispatchedCount = 0;
         BOOL selfUpdated = NO;
         BOOL needsTrustCacheRepack = NO;
+        NSString *stagedGpuBundlePath = nil;
+        NSString *stagedUefiPath = nil;
+        NSString *stagedUefiSha = nil;
+        NSDictionary *stagedUefiItem = nil;
         NSMutableArray<NSDictionary *> *completedItems = [NSMutableArray array];
         NSMutableOrderedSet<NSString *> *launchdLabelsToActivate = [NSMutableOrderedSet orderedSet];
 
@@ -2988,6 +3004,32 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 }] resume];
                 dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
                 if (ownSession) [dlSession finishTasksAndInvalidate];
+                // Fallback: when raw.githubusercontent.com times out, retry via api.github.com raw contents endpoint.
+                if ((!dl || dl.length == 0) && !requiresAuth &&
+                    [urlStr hasPrefix:@"https://raw.githubusercontent.com/"]) {
+                    NSString *rest = [urlStr substringFromIndex:[@"https://raw.githubusercontent.com/" length]];
+                    NSArray<NSString *> *parts = [rest componentsSeparatedByString:@"/"];
+                    if (parts.count >= 4) {
+                        NSString *owner = parts[0];
+                        NSString *repoName = parts[1];
+                        NSString *refName = parts[2];
+                        NSString *relPath = [[parts subarrayWithRange:NSMakeRange(3, parts.count - 3)] componentsJoinedByString:@"/"];
+                        NSString *apiUrl = [NSString stringWithFormat:@"https://api.github.com/repos/%@/%@/contents/%@?ref=%@",
+                                            owner, repoName, relPath, refName];
+                        NSMutableURLRequest *areq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:apiUrl]
+                                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                                        timeoutInterval:30.0];
+                        [areq setValue:@"application/vnd.github.raw" forHTTPHeaderField:@"Accept"];
+                        [areq setValue:@"UniXNUUpdater/0.4" forHTTPHeaderField:@"User-Agent"];
+                        dispatch_semaphore_t asem = dispatch_semaphore_create(0);
+                        [[[NSURLSession sharedSession] dataTaskWithRequest:areq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                            NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+                            if (!e && d && hr.statusCode == 200) dl = d;
+                            dispatch_semaphore_signal(asem);
+                        }] resume];
+                        dispatch_semaphore_wait(asem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)));
+                    }
+                }
                 blob = dl;
             } else if (!isGitHubMode && [urlStr hasPrefix:@"file://"]) {
                 blob = [NSData dataWithContentsOfURL:[NSURL URLWithString:urlStr]];
@@ -3061,26 +3103,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                                           version:[self resolvedCatalogSemVerForComponentId:@"uefi-unified" fallback:item[@"version"]]
                                              auth:auth
                                          stageDir:stageDir];
-                if (auth && kernelSupportsOtaFlash() && self.dryRunSwitch.state == NSControlStateValueOff) {
-                    AuthorizationRef handoffAuth = auth;
-                    auth = NULL;
-                    [completedItems addObject:item];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        self.userlandBusy = NO;
-                        [self releaseAuthRef];
-                        self.authRef = handoffAuth;
-                        NSMutableDictionary *bootMf = [self.manifest mutableCopy] ?: [NSMutableDictionary dictionary];
-                        bootMf[@"partition"] = @"boot";
-                        bootMf[@"version"] = item[@"version"] ?: @"UEFI";
-                        bootMf[@"notes"] = item[@"notes"] ?: @"UEFI 统一 16K 固件成对安全更新";
-                        self.manifest = bootMf;
-                        [self flashInactiveSlotWithPath:stagedBoot sha256:gotSha];
-                    });
-                    [fm removeItemAtPath:stageDir error:nil];
-                    return;
-                }
+                stagedUefiPath = stagedBoot;
+                stagedUefiSha = gotSha;
+                stagedUefiItem = item;
                 stagedCount++;
-                [completedItems addObject:item];
                 continue;
             }
 
@@ -3383,8 +3409,10 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                     char *rmTmpArgs[] = { "-rf", (char *)realTmp.fileSystemRepresentation, NULL };
                     (void)runRootBinary(auth, "/bin/rm", rmTmpArgs);
                     char *cpArgs[] = { "-a", (char *)tmplLibApple.fileSystemRepresentation, (char *)realTmp.fileSystemRepresentation, NULL };
-                    if (runRootBinary(auth, "/bin/cp", cpArgs) == errAuthorizationSuccess &&
-                        [fm fileExistsAtPath:[realTmp stringByAppendingPathComponent:@"System/Library/InstallerSandboxes"]]) {
+                    if (runRootBinary(auth, "/bin/cp", cpArgs) == errAuthorizationSuccess) {
+                        NSString *sandboxDir = [realTmp stringByAppendingPathComponent:@"System/Library/InstallerSandboxes"];
+                        char *mkSbArgs[] = { "-d", "-m", "0755", "-o", "root", "-g", "wheel", (char *)sandboxDir.fileSystemRepresentation, NULL };
+                        (void)runRootBinary(auth, "/usr/bin/install", mkSbArgs);
                         char *rmLinkArgs[] = { "-f", (char *)dataLibApple.fileSystemRepresentation, NULL };
                         (void)runRootBinary(auth, "/bin/rm", rmLinkArgs);
                         char *mvArgs[] = { (char *)realTmp.fileSystemRepresentation, (char *)dataLibApple.fileSystemRepresentation, NULL };
@@ -3424,21 +3452,7 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 if (installedDylibSha.length == 64) {
                     [[NSUserDefaults standardUserDefaults] setObject:installedDylibSha forKey:@"installedAuthStoreDylibSha256"];
                 }
-
-                if (auth && kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
-                    self.dryRunSwitch.state == NSControlStateValueOff) {
-                    AuthorizationRef handoffAuth = auth;
-                    auth = NULL;
-                    [completedItems addObject:item];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        self.userlandBusy = NO;
-                        [self releaseAuthRef];
-                        self.authRef = handoffAuth;
-                        [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:nil];
-                    });
-                    [fm removeItemAtPath:stageDir error:nil];
-                    return;
-                }
+                needsTrustCacheRepack = YES;
                 installedCount++;
                 [completedItems addObject:item];
                 continue;
@@ -3528,21 +3542,12 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 if (artId.length > 0) {
                     [[NSUserDefaults standardUserDefaults] setObject:artId forKey:@"stagedMetalV2ArtifactId"];
                 }
-                if (auth && kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
-                    self.dryRunSwitch.state == NSControlStateValueOff) {
-                    // Hand off to Scheme A in-place gpuaddon + trust-registry repack -> inactive slot flash!
-                    AuthorizationRef handoffAuth = auth;
-                    auth = NULL;
-                    [completedItems addObject:item];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        self.userlandBusy = NO;
-                        [self releaseAuthRef];
-                        self.authRef = handoffAuth;
-                        [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:stagedBundle];
-                    });
-                    [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
-                    return;
-                }
+                [self recordLocalComponentVersion:@"nativemetal-v2"
+                                          version:[self resolvedCatalogSemVerForComponentId:@"nativemetal-v2" fallback:item[@"version"]]
+                                             auth:auth
+                                         stageDir:stageDir];
+                stagedGpuBundlePath = stagedBundle;
+                needsTrustCacheRepack = YES;
                 stagedCount++;
                 [completedItems addObject:item];
                 continue;
@@ -3804,13 +3809,57 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
             }
         }
 
-        // If a TrustCache-dependent binary (e.g. uke-bind-mount) was installed and dry-run is off,
-        // automatically repack active vendor_boot TrustCache into the inactive slot so it works on next reboot.
-        if (!errMsg && !selfUpdated && needsTrustCacheRepack && auth &&
-            kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
-            self.dryRunSwitch.state == NSControlStateValueOff) {
+        // Unified post-batch handoff after ALL selected files/daemons are installed & bootstrapped:
+        // 1. If continuing into a kernel-coupled update, defer vendor_boot repack to the kernel flash
+        //    (so new kernel + staged GPU + updated trust-registry.json are packed in ONE slot switch).
+        // 2. Otherwise, if vendor_boot repack is needed (AuthStore / GPU / Dynamic Island), run it once
+        //    and keep any co-selected UEFI item pending for post-reboot (prevents boot/vendor_boot collision).
+        // 3. Otherwise, if only UEFI was selected, flash boot partition to the inactive slot.
+        if (!errMsg && !selfUpdated && self.continueKernelUpdateAfterUserland) {
+            if (stagedUefiItem) [completedItems addObject:stagedUefiItem];
+            if (stagedGpuBundlePath.length > 0) {
+                NSString *gpuCarry = [stagedGpuBundlePath copy];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.pendingCoupledGpuBundlePath = gpuCarry;
+                });
+            }
+        } else if (!errMsg && !selfUpdated && (needsTrustCacheRepack || stagedGpuBundlePath.length > 0) && auth &&
+                   kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() &&
+                   self.dryRunSwitch.state == NSControlStateValueOff) {
             AuthorizationRef handoffAuth = auth;
             auth = NULL;
+            NSString *gpuCarry = [stagedGpuBundlePath copy];
+            BOOL deferredUefi = (stagedUefiItem != nil);
+            [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.userlandBusy = NO;
+                NSMutableArray<NSDictionary *> *remaining = [NSMutableArray array];
+                for (NSDictionary *pItem in self.pendingUserlandUpdates) {
+                    if (![completedItems containsObject:pItem]) [remaining addObject:pItem];
+                }
+                self.pendingUserlandUpdates = remaining.count ? remaining : nil;
+                if (remaining.count > 0) {
+                    [self refreshUserlandCardUI];
+                    if (deferredUefi) {
+                        self.userlandSubtitle.textColor = [NSColor systemOrangeColor];
+                        self.userlandSubtitle.stringValue = @"已优先重封 vendor_boot；重启后再点安装即可写入 UEFI";
+                    }
+                } else {
+                    [self setUserlandCardVisible:NO];
+                }
+                [self releaseAuthRef];
+                self.authRef = handoffAuth;
+                [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:gpuCarry];
+            });
+            return;
+        } else if (!errMsg && !selfUpdated && stagedUefiPath.length > 0 && auth &&
+                   kernelSupportsOtaFlash() && self.dryRunSwitch.state == NSControlStateValueOff) {
+            if (stagedUefiItem) [completedItems addObject:stagedUefiItem];
+            AuthorizationRef handoffAuth = auth;
+            auth = NULL;
+            NSString *uefiPathCarry = [stagedUefiPath copy];
+            NSString *uefiShaCarry = [stagedUefiSha copy];
+            NSDictionary *uefiItemCarry = stagedUefiItem;
             [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.userlandBusy = NO;
@@ -3823,9 +3872,16 @@ static OSStatus runRootBinary(AuthorizationRef auth, const char *toolPath, char 
                 else [self setUserlandCardVisible:NO];
                 [self releaseAuthRef];
                 self.authRef = handoffAuth;
-                [self repackActiveVendorBootWithKernelPath:nil gpuBundlePath:nil];
+                NSMutableDictionary *bootMf = [self.manifest mutableCopy] ?: [NSMutableDictionary dictionary];
+                bootMf[@"partition"] = @"boot";
+                bootMf[@"version"] = uefiItemCarry[@"version"] ?: @"UEFI";
+                bootMf[@"notes"] = uefiItemCarry[@"notes"] ?: @"UEFI 统一 16K 固件成对安全更新";
+                self.manifest = bootMf;
+                [self flashInactiveSlotWithPath:uefiPathCarry sha256:uefiShaCarry];
             });
             return;
+        } else if (stagedUefiItem) {
+            [completedItems addObject:stagedUefiItem];
         }
 
         if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
@@ -5358,7 +5414,7 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
             // 查询失败：仅在本地明确缺记录时提示触发构建
             if (installedId.length == 0) {
                 itemToMerge = @{
-                    @"id": @"uke-uefi",
+                    @"id": @"uefi-unified",
                     @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
                     @"category": @"uefi",
                     @"version": @"本地缺少/未记录",
@@ -5394,7 +5450,7 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
                         : @"来自 build-uefi.yml：下载并校验 ANDROID! UEFI 镜像与 SHA-256 后暂存。"];
                 if (failed) [notes appendFormat:@"\n\n最近一次构建失败：%@", runInfo];
                 itemToMerge = @{
-                    @"id": @"uke-uefi",
+                    @"id": @"uefi-unified",
                     @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
                     @"category": @"uefi",
                     @"version": [NSString stringWithFormat:@"UEFI Run #%@ · %@", latestSuccess[@"run_number"] ?: @"?", sha7],
@@ -5426,7 +5482,7 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
                 }
                 if (reason) {
                     itemToMerge = @{
-                        @"id": @"uke-uefi",
+                        @"id": @"uefi-unified",
                         @"name": @"统一 16K UEFI 固件（8G/12G 自适应）",
                         @"category": @"uefi",
                         @"version": ver,
@@ -5491,10 +5547,12 @@ static NSString *stripInlineReleaseVerify(NSString *body) {
         BOOL dylibPresent = [fm fileExistsAtPath:@"/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib"];
         BOOL daemonPresent = [fm fileExistsAtPath:@"/usr/local/bin/unixnu-anisetted"];
         BOOL sapdPresent = [fm fileExistsAtPath:@"/usr/local/bin/unixnu-sapd"];
-        BOOL allPresent = dylibPresent && daemonPresent && sapdPresent;
+        BOOL nacdPresent = [fm fileExistsAtPath:@"/usr/local/bin/unixnu-nacd"];
+        BOOL allPresent = dylibPresent && daemonPresent && sapdPresent && nacdPresent;
         NSString *installedArtId = [[NSUserDefaults standardUserDefaults] stringForKey:@"installedAuthStoreArtifactId"] ?: @"";
-        NSString *authMissingDetail = [NSString stringWithFormat:@"dylib=%@ unixnu-anisetted=%@ unixnu-sapd=%@",
-                                       dylibPresent ? @"有" : @"缺", daemonPresent ? @"有" : @"缺", sapdPresent ? @"有" : @"缺"];
+        NSString *authMissingDetail = [NSString stringWithFormat:@"dylib=%@ anisetted=%@ sapd=%@ nacd=%@",
+                                       dylibPresent ? @"有" : @"缺", daemonPresent ? @"有" : @"缺",
+                                       sapdPresent ? @"有" : @"缺", nacdPresent ? @"有" : @"缺"];
 
         NSDictionary *latestRun = (personalRuns.count > 0 && [personalRuns[0] isKindOfClass:[NSDictionary class]]) ? personalRuns[0] : nil;
         NSDictionary *latestSuccess = latestSuccessfulRunInArray(personalRuns);
@@ -6735,7 +6793,9 @@ didFinishDownloadingToURL:(NSURL *)location {
             if (extractedKernelOnly || isKernelMin) {
                 if (self.dryRunSwitch.state == NSControlStateValueOff &&
                     kernelSupportsOtaFlash() && kernelSupportsOtaDumpActive() && self.authRef) {
-                    [self repackActiveVendorBootWithKernelPath:imgPath gpuBundlePath:nil];
+                    NSString *coupledGpu = self.pendingCoupledGpuBundlePath;
+                    self.pendingCoupledGpuBundlePath = nil;
+                    [self repackActiveVendorBootWithKernelPath:imgPath gpuBundlePath:coupledGpu];
                     return;
                 }
                 [self releaseAuthRef];
@@ -7263,7 +7323,22 @@ didFinishDownloadingToURL:(NSURL *)location {
                 self.updateButton.title = @"立即重新启动";
                 self.updateButton.enabled = YES;
                 self.progressLabel.textColor = [NSColor systemGreenColor];
-                self.progressLabel.stringValue = @"✓ 已写入备用槽、核验并切槽（已清理临时镜像），重启生效";
+                self.progressLabel.stringValue = @"✓ 已写入备用槽、核验并切槽（已清理临时镜像），请重启生效";
+                [self updateMenuBarSymbol:@"arrow.clockwise.circle.fill" text:@" 待重启" detail:@"状态：更新已写入备用槽，请重启生效"];
+                [self postNotification:@"UniXNU 更新已完成，请重启生效"
+                                  body:@"新镜像/TrustCache 已写入备用槽位并通过 SHA-256 回读核验，请尽快重新启动平板使更新生效。"];
+                NSAlert *rebootAlert = [[NSAlert alloc] init];
+                rebootAlert.alertStyle = NSAlertStyleInformational;
+                rebootAlert.messageText = @"更新已完成，需要重新启动生效";
+                rebootAlert.informativeText = @"本次更新（内核 / UEFI / GPU / TrustCache）已写入备用槽位并完成回读校验与切槽。\n\n请点击「立即重新启动」使新版本生效；若选择「稍后重启」，可随时在主界面点击「立即重新启动」。";
+                [rebootAlert addButtonWithTitle:@"立即重新启动"];
+                [rebootAlert addButtonWithTitle:@"稍后重启"];
+                if ([rebootAlert runModal] == NSAlertFirstButtonReturn) {
+                    NSTask *rtask = [[NSTask alloc] init];
+                    rtask.launchPath = @"/usr/bin/osascript";
+                    rtask.arguments = @[@"-e", @"tell application \"System Events\" to restart"];
+                    @try { [rtask launch]; } @catch (NSException *e) {}
+                }
             } else if (ok) {
                 cleanupStagedImages();
                 self.progressBar.doubleValue = 100.0;
